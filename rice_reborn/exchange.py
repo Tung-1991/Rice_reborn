@@ -9,18 +9,22 @@ class ExchangeError(RuntimeError):
         super().__init__(message); self.unknown=unknown; self.code=code
 
 class Binance:
-    def __init__(self,key='',secret='',session=None):
+    def __init__(self,key='',secret='',session=None,*,real_trade_enabled=False):
         self.session=session or requests.Session(); self.key=key; self.secret=secret
+        self.real_trade_enabled=real_trade_enabled is True
         self.base='https://api.binance.com'; self.offset=0; self.blocked_until=0; self.permission_at=0
-        self.capabilities={'read':False,'trade':False,'status':'NOT_CONFIGURED'}
+        self.capabilities=self._capabilities('NOT_CONFIGURED')
         self.lock=threading.RLock()
+    def _capabilities(self,status,read=False,key_trade=False,extra=False):
+        return {'read':read,'trade':self.real_trade_enabled and key_trade,'status':status,
+                'key_trade':key_trade,'real_trade_enabled':self.real_trade_enabled,'extra_permissions':extra}
     @property
     def configured(self): return bool(self.key and self.secret)
     @property
     def fingerprint(self): return hashlib.sha256(self.key.encode()).hexdigest()[:20] if self.key else 'public'
     def request(self,method,path,params=None,signed=False):
         if method!='GET':
-            if (method,path) not in {('POST','/api/v3/order'),('DELETE','/api/v3/order')}: raise PermissionError('Gateway chỉ cho phép giao dịch Binance Spot.')
+            if not signed or (method,path) not in {('POST','/api/v3/order'),('DELETE','/api/v3/order')}: raise PermissionError('Gateway chỉ cho phép giao dịch Binance Spot có chữ ký.')
             self.guard_trade()
         if time.time()<self.blocked_until: raise ExchangeError('Binance đang nghỉ theo Retry-After.')
         data=wire(dict(params or {})); headers={}
@@ -41,7 +45,7 @@ class Binance:
         if response.status_code>=400:
             code=payload.get('code') if isinstance(payload,dict) else None
             if code in (-2014,-2015,-1022):
-                self.capabilities={'read':False,'trade':False,'status':'AUTH_ERROR'}; self.permission_at=0
+                self.capabilities=self._capabilities('AUTH_ERROR'); self.permission_at=0
             raise ExchangeError(f'Binance HTTP {response.status_code}, code {code}.',unknown=response.status_code>=500 or code==-1007,code=code)
         return payload
     def sync_time(self):
@@ -52,15 +56,18 @@ class Binance:
             try:
                 self.sync_time()
                 p=self.request('GET','/sapi/v1/account/apiRestrictions',signed=True)
-                self.capabilities={'read':bool(p.get('enableReading')),'trade':bool(p.get('enableReading') and p.get('enableSpotAndMarginTrading')),
-                  'status':'TRADE_ENABLED' if p.get('enableSpotAndMarginTrading') else 'READ_ONLY',
-                  'extra_permissions':any(p.get(k,False) for k in ('enableWithdrawals','enableInternalTransfer','permitsUniversalTransfer','enableFutures','enableMargin'))}
+                read=p.get('enableReading') is True
+                key_trade=read and p.get('enableSpotAndMarginTrading') is True
+                status=('TRADE_ENABLED' if self.real_trade_enabled else 'TRADE_DISABLED') if key_trade else 'READ_ONLY' if read else 'AUTH_ERROR'
+                extra=any(p.get(k,False) for k in ('enableWithdrawals','enableInternalTransfer','permitsUniversalTransfer','enableFutures','enableMargin'))
+                self.capabilities=self._capabilities(status,read,key_trade,extra)
                 self.permission_at=time.time()
-            except ExchangeError:
-                self.capabilities={'read':False,'trade':False,'status':'UNKNOWN'}
+            except ExchangeError as exc:
+                self.capabilities=self._capabilities('AUTH_ERROR' if exc.code in (-2014,-2015,-1022) else 'UNKNOWN'); self.permission_at=0
                 raise
         return self.capabilities
     def guard_trade(self):
+        if not self.real_trade_enabled: raise PermissionError('Giao dịch REAL chưa được bật trên máy chủ.')
         if not self.permissions().get('trade'): raise PermissionError('API chưa có quyền Spot Trade; chức năng đang khóa.')
     def instruments(self):
         data=self.request('GET','/api/v3/exchangeInfo',{'permissions':'SPOT'})
@@ -82,20 +89,22 @@ class Binance:
     def ticker(self): return self.request('GET','/api/v3/ticker/24hr')
     def account(self): return self.request('GET','/api/v3/account',{'omitZeroBalances':'true'},signed=True)
     def orders(self): return self.request('GET','/api/v3/openOrders',signed=True)
-    def order(self,name,client_id): return self.request('GET','/api/v3/order',{'symbol':name,'origClientOrderId':client_id},signed=True)
-    def trades(self,name,from_id=None):
+    def order(self,name,client_id,*,broker_id=None):
+        ids={'orderId':broker_id} if broker_id else {'origClientOrderId':client_id}
+        return self.request('GET','/api/v3/order',{'symbol':name,**ids},signed=True)
+    def trades(self,name,from_id=None,*,order_id=None):
         p={'symbol':name,'limit':1000}
         if from_id is not None: p['fromId']=from_id
+        if order_id is not None: p['orderId']=order_id
         return self.request('GET','/api/v3/myTrades',p,signed=True)
     def fees(self,name): return self.request('GET','/sapi/v1/asset/tradeFee',{'symbol':name},signed=True)
     def place(self,intent):
-        self.guard_trade()
         p={'symbol':intent['symbol'],'side':intent['side'],'type':intent['type'],'quantity':intent['quantity'],'newClientOrderId':intent['client_id'],'newOrderRespType':'FULL'}
         if intent['type']=='LIMIT': p.update(price=intent['price'],timeInForce='GTC')
         return self.request('POST','/api/v3/order',p,signed=True)
     def cancel(self,intent):
-        self.guard_trade()
-        return self.request('DELETE','/api/v3/order',{'symbol':intent['symbol'],'origClientOrderId':intent['client_id']},signed=True)
+        ids={'orderId':intent['broker_id']} if intent.get('broker_id') else {'origClientOrderId':intent['client_id']}
+        return self.request('DELETE','/api/v3/order',{'symbol':intent['symbol'],**ids},signed=True)
 
 class MarketStreams:
     """Bounded latest-value cache. No tick history is retained in RAM."""

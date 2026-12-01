@@ -2,6 +2,16 @@
 
 Chạy `python -m pytest tests/v1 -q`. Fixture chặn mạng; mọi credentials trong test đều giả.
 
+Kiểm tra trình duyệt demo trên desktop và mobile:
+
+```bash
+python -m pip install -r requirements.lock -e '.[dev,browser]'
+python -m playwright install chromium
+python -m pytest tests/browser -q
+```
+
+Có thể đặt `RICE_TEST_CHROMIUM` thành đường dẫn Chrome/Chromium có sẵn. Bộ test khởi động demo loopback với dữ liệu tạm. GitHub Actions chạy unit test trên Linux/Windows, kiểm tra systemd unit, chạy browser test và kiểm tra wheel đã cài trước khi phát hành theo tag.
+
 - `test_engine.py`: preset VA, Decimal/lô, bộ nhớ EMA, priority thoát, lệnh/fill nguyên tử, PAPER và khóa thực thi REAL.
 - `test_web.py`: đăng nhập, CSRF, IP:port, secret, REAL/PAPER và các thao tác UI/API.
 - `test_integrations.py`: permission/signing/rate limit, Telegram retry/dedup/OFF, backtest từ dữ liệu giả đến Excel theo mẫu.

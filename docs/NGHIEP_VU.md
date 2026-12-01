@@ -32,9 +32,9 @@ Nhanh lớn hơn chậm không tự chứng minh giao cắt. Cắt live cần ha
 
 BUY có khớp đầu tiên tiêu thụ tín hiệu. SELL một phần giữ bộ nhớ; SELL hết mới reset. Mỗi cắt BOT chỉ thử đặt một lần; hủy/từ chối khớp 0 không tự thử lại. Bỏ cắt là override tạm theo mã/sổ, vẫn qua các điều kiện khác và hết sau một lần thử/restart.
 
-API quyền Read không tạo yêu cầu giao dịch REAL đang chờ cấp quyền. Giao dịch REAL cần quyền key được xác minh, tài khoản cho phép, dữ liệu mới và các điều kiện nghiệp vụ; giao diện bị vô hiệu hóa không phải lớp kiểm tra duy nhất. Permission UNKNOWN/AUTH_ERROR khóa thực thi. BOT ON/OFF độc lập với Telegram; BOT OFF chặn lệnh tự động chưa gửi, tiếp tục quan sát/đối soát.
+API quyền Read tiếp tục theo dõi, đối soát và thông báo. Giao dịch REAL cần mở khóa cấp ứng dụng, quyền key được xác minh, tài khoản cho phép, dữ liệu mới và các điều kiện nghiệp vụ. Permission UNKNOWN/AUTH_ERROR khóa thực thi. BOT OFF chặn lệnh tự động chưa gửi và tiếp tục quan sát/đối soát.
 
-Mỗi lượt BUY có vị thế riêng; sửa phần dư cùng lượt giữ ID vị thế. SELL gắn đúng vị thế, không vượt khối lượng chưa phân bổ cho SELL khác. Không suy có khớp từ tín hiệu, giá LIMIT hoặc snapshot số dư. Timeout là UNKNOWN; không POST lại trước đối soát. Fill receipt, số lượng, vốn và lệnh cập nhật cùng transaction. Lệnh ngoài app hiển thị riêng; không đoán gán vào vị thế chỉ dựa trên mã.
+Mỗi lượt BUY có vị thế riêng. Sửa LIMIT giữ ID vị thế và chỉ tạo lệnh mới sau khi xác nhận hủy, với lượng khớp bằng lúc duyệt. Nếu có fill mới hoặc trạng thái chưa rõ, giao diện yêu cầu đối soát và xem lại. Yêu cầu sửa có ID chống gửi trùng qua restart. SELL gắn đúng vị thế và giữ giới hạn khối lượng chưa phân bổ. Timeout là UNKNOWN và được đối soát theo ID lệnh. Fill receipt, số lượng, vốn và lệnh cập nhật cùng transaction. Lệnh ngoài app hiển thị riêng.
 
 RECHECK xác minh lại nhánh/đợt E/quyền trước gửi SELL chưa lên sàn. SL ưu tiên cao nhất; tiếp theo TP 100%, E, TP một phần, PROTECT. SL/TP không phụ thuộc việc EMA sẵn sàng. E thiếu dữ liệu giữ trạng thái đợt, không coi là đã hết điều kiện. ARM/DYNAMIC chỉ bán khi giá còn trên vốn; không chặn E/SL khi lỗ. Khối lượng tính theo gốc/còn lại rồi làm tròn xuống bước cặp; phần không giao dịch được ghi dust.
 
@@ -50,7 +50,7 @@ Các cửa sổ UI đọc snapshot và lịch sử phân trang. Đóng trình du
 
 Telegram có outbox bền vững, dedup riêng sự kiện/sổ/mã, chỉ xác nhận sau delivery thành công. Gửi lỗi được retry có giãn cách. Telegram OFF với gửi bù OFF bỏ tin phát sinh khi tắt; bật lại chỉ nhận tin mới. Thông báo không tiêu thụ quyền giao cắt hoặc được diễn giải là đã mua/bán.
 
-Backtest worker tách process và credentials, chạy tuần tự/ưu tiên thấp, dùng chung Strategy và Execution PAPER. Dữ liệu khởi động đủ nền, ghép nến phút thành nến ngày từ những mẫu đã xuất hiện; lệnh ENTRY thực hiện ở open quan sát kế tiếp. Đường OHLC bảo thủ open → low → high → close không là thứ tự tick thật. Phí mô phỏng 0,1% USDT, slippage 0,05%; báo cáo ghi rõ giả định. Có DAILY/REPLAY; MAX LỆNH=1 được kiểm tra rõ. Excel một cặp/một file/một sheet, bảng lượt theo mẫu CTS đã bỏ các cột T+2 và có INFO/mốc ngày thực tế.
+Backtest worker tách process và credentials, chạy tuần tự/ưu tiên thấp, dùng chung Strategy và Execution PAPER. DAILY và REPLAY chỉ dùng dữ liệu đã có tại mỗi mốc. Sau khi có tín hiệu từ giá đóng, ENTRY và thoát E có thể khớp ở giá mở quan sát tiếp theo của chính cặp đó. Các nhánh giá dùng đường giả định open → low → high → close và thứ tự ưu tiên VA. Phí mô phỏng 0,1% USDT, slippage 0,05%. Excel mỗi cặp một file, có INFO ghi giả định và phiên bản mô phỏng. Báo cáo đời cũ mang nhãn mô phỏng v1 trong lịch sử, file gốc vẫn đọc được. Mô phỏng hỗ trợ MAX LỆNH=1.
 
 ## Giới hạn nghiệm thu
 

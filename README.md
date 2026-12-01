@@ -2,7 +2,7 @@
 
 Web terminal nhẹ cho **Binance Spot**, chuyển nghiệp vụ MayinTien sang Crypto: preset VA, P1/P2/P3, REAL/PAPER, mua bán tay/BOT, SL/TP/E/ARM/DYNAMIC, Telegram, lịch sử và backtest.
 
-API **Read** dùng đầy đủ cho theo dõi/thông báo. Chức năng đặt/sửa/hủy REAL có sẵn và chỉ thực thi khi API được xác minh có quyền Spot Trade. Cấp quyền không tự bật BOT. Không có endpoint Futures, Margin, chuyển hoặc rút tiền.
+API **Read** hỗ trợ theo dõi và thông báo. Bản nghiệm thu VPS dùng key Read và giữ `RICE_ENABLE_REAL_TRADE=0`. Nếu nâng quyền trong một đợt nghiệm thu riêng, backend vẫn kiểm tra quyền Spot Trade, trạng thái tài khoản và độ mới dữ liệu. BOT khởi động OFF.
 
 ## Mở trên Windows
 
@@ -46,13 +46,31 @@ sudo rice-rebornctl restart
 sudo rice-rebornctl status
 sudo rice-rebornctl logs
 sudo rice-rebornctl update
+sudo rice-rebornctl rollback
 sudo rice-rebornctl check
+sudo rice-rebornctl doctor
 sudo rice-rebornctl state-check
 sudo rice-rebornctl preset-va
 sudo rice-rebornctl backup
+sudo rice-rebornctl backup-verify /đường/dẫn/rice-backup.zip
 ```
 
-Update dùng Git fast-forward, dừng khi checkout có thay đổi; không reset/stash. Môi trường mới dựng riêng trong `/opt/rice-reborn/venvs/`; pip không ghi đè bản đang chạy. Trước khi chuyển môi trường, service dừng ngắn để backup SQLite/credentials. Nếu bản mới không qua health check khởi động, launcher trả môi trường và unit về bản cũ, giữ nguyên sổ tài chính. Backup chứa secret, quyền 600 trong thư mục 700; không đưa lên Git. Các môi trường/backup cũ được giữ để vận hành tự dọn.
+### Cài bản phát hành đã qua CI
+
+Tải wheel, `requirements.lock`, `BUILD_SHA` và `SHA256SUMS` của cùng một tag từ GitHub Releases. Đặt bốn file vào một thư mục trên VPS và dùng launcher từ checkout tin cậy của cùng bản phát hành.
+
+```bash
+sudo bash deploy/rice-reborn.sh install-release ~/rice-release
+```
+
+Launcher kiểm checksum và chuẩn bị venv/unit trước khi dừng service. Khi chuyển bản lỗi, launcher khôi phục môi trường, unit và trạng thái service trước đó. Rollback mã giữ nguyên sổ tài chính. Lệnh `update` là đường cập nhật từ source khi cần, dùng Git fast-forward và yêu cầu checkout sạch. Sau cập nhật, mở `/readyz` qua tunnel để đối chiếu `build` với `BUILD_SHA`. Bản cũ có thể chưa có khóa REAL cấp ứng dụng, nên khi rollback về bản cũ vẫn giữ key Binance Read.
+
+### Nghiệm thu PAPER/Read
+
+1. Chạy `sudo rice-rebornctl doctor` và `sudo rice-rebornctl state-check`. Kiểm tra `/healthz`, `/readyz` và đăng nhập qua SSH tunnel. Cloud Firewall mở TCP 22 cho IP quản trị. Kiểm tra outbound DNS, HTTPS/WSS TCP 443 và market WSS Binance TCP 9443.
+2. Cấu hình Binance Read và chat Telegram đã chọn. Mở **Hệ thống** để kiểm tra giá, tài khoản và đối soát. Bấm gửi thử một tin Telegram. Chỉ bật BOT ở sổ PAPER trong phiên nghiệm thu.
+3. Theo dõi 24 giờ qua một lần đóng nến UTC. Chạy REPLAY ba cặp, bảy ngày, kiểm tra trạng thái worker, báo cáo Excel, RAM, restart và khả năng cập nhật dữ liệu trở lại sau khi kết nối phục hồi.
+4. Tạo backup, chạy `backup-verify` với file launcher vừa in và chuyển một bản đã mã hóa sang máy quản trị. Ghi lại SHA, thời điểm test, trạng thái dịch vụ và các lỗi còn lại trước khi chốt.
 
 Đổi mật khẩu:
 
@@ -71,7 +89,7 @@ Cách truy cập hiện tại dùng SSH tunnel: chọn mục 1 và làm theo l�
 - **Vị thế:** chọn SL/TP/E/PROTECT, quyền BOT/tự bán, cấu hình thoát riêng hoặc về RULE. Đo lại MAE/MFE từ giá phút sau lúc mua; thao tác hoàn tất tạm tắt tự bán để kiểm tra.
 - **Phiếu lệnh:** MARKET, LIMIT hoặc LIMIT kích hoạt tại bot. Để trống KL dùng AUTO theo ngân sách; LIMIT tính theo giá nhập. AUTO chưa xác nhận tín hiệu. TP/SL và E/M trên phiếu chỉ áp dụng lượt BUY tay mới. SELL ở bảng lệnh hoặc BÁN ĐÃ CHỌN. REAL hỏi xác nhận trước gửi; backend luôn kiểm tra quyền độc lập với UI.
 - **Telegram:** nhóm tín hiệu/thoát/lệnh/hệ thống, gom BUY, cooldown và gửi bù. Gửi thử chỉ chạy khi bấm nút tương ứng.
-- **Backtest:** một worker riêng, DAILY hoặc REPLAY phút, cùng rule và bộ thực thi PAPER. Một file Excel/một sheet mỗi cặp theo cấu trúc CTS, có các mốc kiểm tra ngày. MAX LỆNH=1 như MayinTien; không giả kết quả cho MAX>1.
+- **Backtest:** một worker riêng, DAILY hoặc REPLAY phút, cùng rule và bộ thực thi PAPER. Excel ghi phiên bản mô phỏng và giả định khớp. Tín hiệu từ giá đóng được xét thực thi ở lần mở kế tiếp của cặp. MAX LỆNH=1 như MayinTien.
 
 ## Runtime và kiểm tra
 

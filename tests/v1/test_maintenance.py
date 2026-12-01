@@ -10,7 +10,7 @@ import pytest
 from dotenv import dotenv_values
 from rice_reborn.config import DEFAULT_SETTINGS,DEFAULT_RULES,Environment
 from rice_reborn.lease import RuntimeLease
-from rice_reborn.maintenance import apply_va,backup,configure_access,state_check,check_environment
+from rice_reborn.maintenance import apply_va,backup,configure_access,state_check,check_environment,real_risk_check,verify_backup
 from rice_reborn.store import Store
 
 
@@ -68,6 +68,8 @@ def test_backup_keeps_consistent_database_and_protected_credentials(home,capsys)
             assert json.loads(db.execute('SELECT payload FROM documents WHERE kind="paper"').fetchone()[0])=='123.45'
     assert 'fake-secret' not in capsys.readouterr().out
     if os.name!='nt': assert archive.stat().st_mode&0o777==0o600
+    assert verify_backup(archive)==0
+    assert 'fake-secret' not in capsys.readouterr().out
 
 def test_backup_includes_committed_wal_without_touching_live_database(home):
     env=Environment(); path=env.data/'account-wal.sqlite3'
@@ -98,6 +100,45 @@ def test_state_check_reports_corruption_without_repair(home):
     store.put('order','broken',order)
     assert state_check()==1
     assert store.get('order','broken')==order
+
+
+@pytest.mark.parametrize('invalid_member',['../escape','data/v1/account-test.sqlite3'])
+def test_verify_backup_rejects_invalid_path_or_digest_without_writes(home,invalid_member):
+    archive=home/'invalid.zip'
+    with zipfile.ZipFile(archive,'w') as output:
+        output.writestr(invalid_member,b'tampered')
+        output.writestr('manifest.json',json.dumps({'files':{invalid_member:'not-the-digest'}}))
+    assert verify_backup(archive)==1
+    assert not (home/'data').exists()
+    assert not (home/'escape').exists()
+
+
+def test_verify_backup_checks_restored_ledger_without_touching_live(home):
+    env=Environment(); store=Store(env.data/'account-public.sqlite3')
+    order={'side':'BUY','quantity':'1','filled':'.7','remaining':'.8','status':'NEW'}
+    store.put('order','broken',order)
+    archive=backup(home/'backups')
+    assert verify_backup(archive)==1
+    assert store.get('order','broken')==order
+
+
+@pytest.mark.parametrize('status',['PENDING','NEW','UNKNOWN','ACCOUNTING_PENDING','PAUSED'])
+def test_read_only_release_preflight_blocks_active_real_orders(home,status):
+    env=Environment(); store=Store(env.data/'account-test.sqlite3')
+    store.put('order','queued',{'mode':'REAL','status':status})
+    assert real_risk_check()==1
+    assert check_environment()==1
+    assert store.get('order','queued')['status']==status
+
+
+def test_read_only_release_preflight_accepts_reconciled_holding(home):
+    env=Environment(); store=Store(env.data/'account-test.sqlite3')
+    store.put('order','settled',{'mode':'REAL','status':'FILLED'})
+    store.put('order','paper',{'mode':'PAPER','status':'NEW'})
+    store.put('position','holding',{'mode':'REAL','quantity':'1','fees_pending':[]})
+    assert real_risk_check()==0
+    store.put('position','unresolved',{'mode':'REAL','quantity':'0','fees_pending':['pending']})
+    assert real_risk_check()==1
 
 
 def test_access_modes_preserve_secrets_and_custom_port(home):

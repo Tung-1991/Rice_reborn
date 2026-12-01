@@ -17,9 +17,9 @@
     </section>
     <section class="control panel">
       <div class="control-row"><span>CẶP</span><select id="order-symbol" name="symbol" form="order-form" aria-label="Cặp giao dịch"><option>BTCUSDT</option></select></div>
-      <div class="control-row"><span>MODE</span><div class="mode-controls"><div class="segmented"><button id="mode-real">REAL</button><button id="mode-paper">PAPER</button></div><button id="bot-toggle" class="bot-off">BOT · OFF</button></div></div>
+      <div class="control-row"><span>MODE</span><div class="mode-controls"><div class="segmented"><button id="mode-real">REAL</button><button id="mode-paper">PAPER</button></div><button id="bot-toggle" class="bot-off" disabled>BOT · OFF</button></div></div>
       <div class="control-row"><span>TOOLS</span><div class="two-controls"><button data-modal="rules">⚙ RULE</button><button data-modal="connections">⛓ KẾT NỐI <span id="connection-dot"></span></button></div></div>
-      <div class="control-row"><span>E/M</span><div class="two-controls"><button id="entry-protect" title="PROTECT cho lượt mua tay mới">PROTECT · ON</button><button id="entry-e" title="E chỉ báo cho lượt mua tay mới">E · ON</button></div></div>
+      <div class="control-row"><span>E/M</span><div class="two-controls"><button id="entry-protect" title="PROTECT cho lượt mua tay mới">PROTECT · OFF</button><button id="entry-e" title="E chỉ báo cho lượt mua tay mới">E · OFF</button></div></div>
     </section>
     <section class="order panel">
       <form id="order-form">
@@ -30,7 +30,7 @@
           <div class="ticket-pnl"><div><strong class="positive">TP</strong><span id="ticket-tp">—</span></div><div><strong class="negative">SL</strong><span id="ticket-sl">—</span></div><div><strong class="warn">FEE</strong><span id="ticket-fee">—</span></div></div>
           <div class="ticket-money"><strong>VỐN + PHÍ</strong><span id="order-notional">—</span></div>
         </div>
-        <div class="order-action"><select name="type" aria-label="Loại lệnh"><option value="MARKET">MARKET</option><option value="LIMIT">LIMIT</option><option value="LOCAL_LIMIT">LIMIT KÍCH HOẠT</option></select><button type="submit" id="submit-order" class="primary">ĐẶT MUA</button><button type="button" data-modal="order-help" title="Giải thích phiếu lệnh">ⓘ</button></div>
+        <div class="order-action"><select name="type" aria-label="Loại lệnh"><option value="MARKET">MARKET</option><option value="LIMIT">LIMIT</option><option value="LOCAL_LIMIT">LIMIT KÍCH HOẠT</option></select><button type="submit" id="submit-order" class="primary" disabled>ĐẶT MUA</button><button type="button" data-modal="order-help" title="Giải thích phiếu lệnh">ⓘ</button></div>
         <div class="manual-grid">
           <label><span>KL · <span id="quantity-unit">BTC</span></span><div class="quantity-input"><input name="quantity" type="number" min="0" step="any" placeholder="AUTO" aria-label="Khối lượng"><button type="button" id="auto-quantity" title="Tính theo vốn và giới hạn cặp">↻</button></div></label>
           <label><span>GIÁ LIMIT</span><input name="price" type="number" min="0" step="any" aria-label="Giá LIMIT" placeholder="THỊ TRƯỜNG"></label>
@@ -68,7 +68,7 @@
         </article>
       </div>
       <div id="system-log" class="system-log" hidden></div>
-      <footer class="health"><strong>HEALTH</strong><span id="health-title">ĐANG KHỞI ĐỘNG</span><span id="health-time">—</span><button data-modal="health">ⓘ</button></footer>
+      <footer class="health"><strong>HEALTH</strong><span id="health-title">ĐANG KHỞI ĐỘNG</span><span id="health-time">—</span><button data-modal="health" aria-label="Trạng thái hệ thống">ⓘ</button></footer>
     </section>
     <div class="terminal-footer"><span id="clock">—</span><span id="errors"></span></div>
   </section>

@@ -1,7 +1,8 @@
 """Single-process market/strategy coordinator, independent of open browser tabs."""
 from copy import deepcopy
 from datetime import datetime,timezone,timedelta
-import hashlib,json,logging,math,os,queue,threading,time,uuid
+import hashlib,json,logging,math,os,queue,re,threading,time,uuid
+from . import __version__
 from .config import DEFAULT_SETTINGS,RULE_VERSION,validate_settings,symbol
 from .models import DAY,Instrument,dec,new_position,wire
 from .store import Store
@@ -12,23 +13,40 @@ from .telegram import Telegram
 from .portfolio import buy_budget,entry_block
 
 LOG=logging.getLogger(__name__)
+COORDINATOR_TIMEOUT=30
+QUOTE_MAX_AGE=10
+ACCOUNT_MAX_AGE=20
 
 class Service:
     def __init__(self,env,gateway=None,recover_jobs=True):
-        self.env=env; self.gateway=gateway or Binance(env.get('BINANCE_API_KEY'),env.get('BINANCE_API_SECRET'))
+        self.env=env
+        self.gateway=gateway or Binance(
+            env.get('BINANCE_API_KEY'), env.get('BINANCE_API_SECRET'),
+            real_trade_enabled=not env.demo and env.get('RICE_ENABLE_REAL_TRADE')=='1',
+        )
+        build=os.getenv('RICE_BUILD_SHA','')
+        self.build=build if re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?|[0-9]+\.[0-9]+\.[0-9]+',build) else __version__
         self.store=Store(env.data/('account-'+self.gateway.fingerprint+'.sqlite3'))
         self.settings=validate_settings(self.store.get('settings',default=deepcopy(DEFAULT_SETTINGS)))
         self.strategy=Strategy(self.store); self.telegram=Telegram(self.store,env); self.telegram.configure(self.settings)
         self.execution=Execution(self.store,self.gateway,self.strategy,self.notice); self.execution.settings=self.settings
         self.streams=MarketStreams(self.gateway,self.on_event); self.stop=threading.Event(); self.lock=self.execution.lock
         self.bars={}; self.decisions={'REAL':{},'PAPER':{}}; self.exits={}; self.context={}; self.errors={}; self.latest={}; self.events=queue.Queue(maxsize=500)
-        self.started=time.time(); self.last_scan=0; self.loading=False; self.last_account=0; self.last_reconcile=0; self.last_trace=0; self.history_loaded=set(); self.market_at=0
-        self.jobs={}; self.selected_mode='PAPER'; self.override={}; self._threads=[]; self._observed_errors={}
+        self.started=time.time(); self.last_scan=0; self.loading=False; self.last_reconcile=0; self.last_trace=0; self.history_loaded=set(); self.market_at=0
+        self.jobs={}; self.job_lock=threading.RLock()
+        self.selected_mode='PAPER'; self.override={}; self._threads=[]; self._observed_errors={}
+        self._workers_lock=threading.Lock()
+        self._coordinator_at=None; self._reconcile_attempt=None; self._reconciling=False
         if recover_jobs:
             from .backtest import atomic
             for path in (env.data/'backtests').glob('*/job.json'):
-                job=json.loads(path.read_text(encoding='utf-8'))
-                if job['status'] in ('QUEUED','RUNNING'): job.update(status='INTERRUPTED',message='Backend đã khởi động lại; dữ liệu lượt chạy được giữ.'); atomic(path,job)
+                try:
+                    job=json.loads(path.read_text(encoding='utf-8'))
+                    if isinstance(job,dict) and job.get('status') in ('QUEUED','RUNNING'):
+                        job.update(status='INTERRUPTED',message='Backend đã khởi động lại; dữ liệu lượt chạy được giữ.')
+                        atomic(path,job)
+                except (OSError,ValueError):
+                    LOG.warning('Không đọc được trạng thái lượt backtest %s.',path.parent.name)
         with self.store.transaction() as db:
             for row in db.execute('SELECT id,payload FROM documents WHERE kind="memory"').fetchall():
                 value=json.loads(row['payload']); value.pop('candidate',None); value.pop('candidate_at',None); self.store.put('memory',row['id'],value)
@@ -60,14 +78,16 @@ class Service:
             try: self.events.put_nowait(row)
             except queue.Full: self.errors['user_stream']='Hàng đợi đầy; đang đối soát REST.'
     def refresh_async(self):
-        if self.env.demo: return
-        if self.loading: return
-        self.loading=True
+        with self._workers_lock:
+            if self.env.demo or self.loading or self.stop.is_set(): return
+            self.loading=True
         def run():
             try: self.refresh()
             except Exception as exc:
                 LOG.exception('Market refresh failed'); self.errors['market']=str(exc)
-            finally: self.loading=False
+            finally:
+                with self._workers_lock:
+                    self.loading=False
         t=threading.Thread(target=run,name='market-loader',daemon=True); t.start()
     def refresh(self):
         now=time.time()
@@ -76,9 +96,9 @@ class Service:
         if self.gateway.configured:
             try:
                 self.gateway.permissions(); account=self.gateway.account()
-                self.execution.account=account; self.execution.account_at=time.time(); self.last_account=time.time(); self.errors.pop('account',None)
-                # Account permission is an additional restriction, never a replacement for key permission.
-                if account.get('canTrade') is False: self.gateway.capabilities['trade']=False
+                with self.lock:
+                    self.execution.account=account; self.execution.account_at=time.time()
+                self.errors.pop('account',None)
             except ExchangeError as exc: self.errors['account']=str(exc)
             try:
                 self.execution.external_orders=self.gateway.orders(); self.execution.orders_at=time.time(); self.errors.pop('orders',None)
@@ -104,6 +124,7 @@ class Service:
                 for row in prices:
                     if row['symbol'] in names and time.time()-self.latest.get(row['symbol'],{}).get('at',0)>10:
                         self.latest[row['symbol']]={'price':row['price'],'at':time.time(),'source':'REST'}
+                self.errors.pop('prices',None)
             except ExchangeError as exc: self.errors['prices']=str(exc)
         self.streams.start(names & set(self.execution.instruments)); self.last_scan=time.time(); self.errors.pop('market',None)
     def recover_history(self,name):
@@ -147,6 +168,7 @@ class Service:
         with self.lock:
             for name,q in list(self.latest.items()):
                 if not name.endswith(':bar'): self.execution.quotes[name]=dict(q)
+            allow_real_trade=self.trading_capabilities(now)['trade']
             rows_map={}; r=self.settings['rules']
             for name in list(self.bars):
                 try: rows_map[name]=self.working_rows(name,now)
@@ -189,7 +211,7 @@ class Service:
                 for p in self.execution.positions():
                     name=p['symbol']; mode=p['mode']; q=self.execution.quotes.get(name,{})
                     if now-q.get('at',0)>10: continue
-                    can_act=self.execution.bot[mode] and p['managed'] and p.get('auto_sell',True) and p.get('bot_trade',True) and (mode=='PAPER' or self.gateway.capabilities.get('trade'))
+                    can_act=self.execution.bot[mode] and p['managed'] and p.get('auto_sell',True) and p.get('bot_trade',True) and (mode=='PAPER' or allow_real_trade)
                     evaluated=p if can_act else {**p,'overrides':{**p.get('overrides',{}),'normal_policy':'ALERT','dynamic_policy':'ALERT','indicator_exit_policy':'ALERT'}}
                     prior_protect=dict(p.get('metrics',{}).get('protect',{}))
                     ex=self.strategy.position(evaluated,self.decisions[mode].get(name,{}),r,self.execution.instruments[name],q['price'],now)
@@ -211,7 +233,7 @@ class Service:
                 try: self.execution.create(data,'BOT')
                 except (ValueError,PermissionError) as exc: self.errors['exit:'+pid]=str(exc)
             for mode in ('REAL','PAPER'):
-                if self.execution.bot[mode] and (mode=='PAPER' or self.gateway.capabilities.get('trade')): self.auto_buy(mode,now)
+                if self.execution.bot[mode] and (mode=='PAPER' or allow_real_trade): self.auto_buy(mode,now)
             self.execution.process(self.exits)
             if self.settings['trace_enabled'] and now-self.last_trace>=self.settings['trace_minutes']*60:
                 for mode in ('REAL','PAPER'):
@@ -236,7 +258,7 @@ class Service:
     def set_bot(self,mode,on):
         if mode not in ('REAL','PAPER'): raise ValueError('Sổ không hợp lệ.')
         with self.lock:
-            if on and mode=='REAL': self.gateway.guard_trade()
+            if on and mode=='REAL': self.execution.guard_real_trade()
             if on and dec(self.settings['capital_usdt'] if mode=='REAL' else self.settings['paper_capital'])<=0: raise ValueError('Cấu hình vốn trước khi bật BOT.')
             self.execution.bot[mode]=bool(on)
             if on: self.execution.bot['PAPER' if mode=='REAL' else 'REAL']=False
@@ -336,17 +358,63 @@ class Service:
             elif kind=='whipsaw': m['whipsaw_reset']={'day':int(time.time()*1000)//DAY*DAY,'pair':[self.settings['rules']['buy_ema_fast'],self.settings['rules']['buy_ema_slow']]}
             else: raise ValueError('Loại khóa không hợp lệ.')
             self.strategy.save(name,mode,m)
+    def trading_capabilities(self,now):
+        capabilities=dict(self.gateway.capabilities)
+        account_age=now-self.execution.account_at
+        account_can_trade=self.execution.account.get('canTrade')
+        capabilities.update(
+            can_cancel=not self.env.demo and bool(capabilities.get('trade')),
+            trade=not self.env.demo and bool(capabilities.get('trade')) and account_can_trade is True and 0<=account_age<=ACCOUNT_MAX_AGE,
+            account_can_trade=account_can_trade,
+        )
+        return capabilities
+
+    def ready(self):
+        heartbeat=self._coordinator_at
+        return not self.stop.is_set() and heartbeat is not None and time.monotonic()-heartbeat<=COORDINATOR_TIMEOUT
+
+    def component_status(self,now,quotes,jobs):
+        def component(status,last_success_at=None,**fields):
+            return {'status':status,'last_success_at':last_success_at or None,**fields}
+
+        heartbeat=self._coordinator_at
+        coordinator_at=now-(time.monotonic()-heartbeat) if heartbeat is not None else None
+        coordinator_state='ERROR' if 'runtime' in self.errors else 'READY' if self.ready() else 'STALE' if heartbeat is not None else 'WAITING'
+        names=self.settings['watchlist']
+        times=[quotes.get(name,{}).get('at',0) for name in names]
+        recent=sum(0<=now-at<=QUOTE_MAX_AGE for at in times)
+        market_state='CURRENT' if recent==len(names) else 'DEGRADED' if recent else 'ERROR' if 'market' in self.errors or 'prices' in self.errors else 'STALE' if any(times) else 'WAITING'
+        account_at=self.execution.account_at
+        account_state='DEMO' if self.env.demo else 'NOT_CONFIGURED' if not self.gateway.configured else 'ERROR' if 'account' in self.errors else 'CURRENT' if 0<=now-account_at<=ACCOUNT_MAX_AGE else 'STALE' if account_at else 'WAITING'
+        reconcile_state='NOT_CONFIGURED' if not self.gateway.configured else 'DEGRADED' if 'reconciliation' in self.errors else 'CURRENT' if 0<=now-self.last_reconcile<=COORDINATOR_TIMEOUT else 'CHECKING' if self._reconciling else 'STALE' if self.last_reconcile else 'WAITING'
+        telegram_state='NOT_CONFIGURED' if not self.telegram.configured else 'OFF' if not self.settings['telegram_enabled'] else 'ERROR' if self.telegram.error else 'CURRENT' if self.telegram.last_sent_at else 'WAITING'
+        running=next((job for job in jobs if job.get('status') in ('QUEUED','RUNNING')),None)
+        latest=jobs[0] if jobs else {}
+        latest_success=next((job.get('finished_at') for job in jobs if job.get('status')=='COMPLETE'),None)
+        return {
+            'coordinator':component(coordinator_state,coordinator_at),
+            'market':component(market_state,max(times,default=0),fresh_symbols=recent,total_symbols=len(names)),
+            'account':component(account_state,account_at),
+            'reconciliation':component(reconcile_state,self.last_reconcile),
+            'telegram':component(telegram_state,self.telegram.last_sent_at),
+            'worker':component(running['status'] if running else latest.get('status','IDLE'),latest_success),
+        }
+
     def snapshot(self):
+        now=time.time()
+        quotes=dict(self.execution.quotes)
+        jobs=self.job_status()
+        components=self.component_status(now,quotes,jobs)
         positions=self.execution.positions(); holdings=[]; total=dec(0)
         for b in self.execution.account.get('balances',[]):
             q=dec(b['free'])+dec(b['locked'])
             if not q: continue
-            quote=1 if b['asset']=='USDT' else self.execution.quotes.get(b['asset']+'USDT',{}).get('price')
+            quote=1 if b['asset']=='USDT' else quotes.get(b['asset']+'USDT',{}).get('price')
             value=q*dec(quote) if quote else None
             if value is not None: total+=value
             holdings.append({**b,'value':value})
         for p in positions:
-            q=self.execution.quotes.get(p['symbol'],{}); price=q.get('price'); entry=dec(p['entry'])
+            q=quotes.get(p['symbol'],{}); price=q.get('price'); entry=dec(p['entry'])
             p.update(price=price,price_at=q.get('at'),pnl=(dec(price)-entry)*dec(p['quantity']) if price and p.get('cost_known') else None,
                      profit_pct=(dec(price)/entry-1)*100 if price and entry else None,exit=self.exits.get(p['id']))
         try: paper_cash=self.execution.balance('PAPER')
@@ -359,16 +427,42 @@ class Service:
             if not rows: continue
             bar=self.latest.get(name+':bar') or rows[-1]
             previous=next((x['close'] for x in reversed(rows) if x['open_time']<bar['open_time']),None)
-            quote=self.execution.quotes.get(name,{})
+            quote=quotes.get(name,{})
             daily[name]={'open_time':bar['open_time'],'high':max(float(bar['high']),float(quote.get('price',bar['close']))),
                 'low':min(float(bar['low']),float(quote.get('price',bar['close']))),'previous_close':previous}
-        return wire({'version':RULE_VERSION,'demo':self.env.demo,'uptime':time.time()-self.started,'loading':self.loading,'updated_at':time.time(),
-            'capabilities':self.gateway.capabilities,'bot':self.execution.bot,'quotes':self.execution.quotes,'decisions':self.decisions,'context':self.context,
+        return wire({'version':RULE_VERSION,'build':self.build,'components':components,'demo':self.env.demo,'uptime':now-self.started,'loading':self.loading,'updated_at':now,
+            'capabilities':self.trading_capabilities(now),'bot':self.execution.bot,'quotes':quotes,'decisions':{mode:dict(decisions) for mode,decisions in self.decisions.items()},'context':dict(self.context),
             'positions':positions,'orders':local_orders[-150:]+outside,'holdings':holdings,'nav':total,'paper_cash':paper_cash,'account_at':self.execution.account_at,
-            'account_status':'CURRENT' if time.time()-self.execution.account_at<=20 else 'STALE' if self.execution.account_at else 'NOT_CONFIGURED',
-            'streams':self.streams.health,'errors':{**self.errors,**({'telegram':self.telegram.error} if self.telegram.error else {})},
-            'telegram_configured':self.telegram.configured,'api_configured':self.gateway.configured,'settings':self.settings,'jobs':self.job_status(),
-            'chart':{name:[x['close'] for x in rows[-60:]] for name,rows in self.bars.items()},'daily':daily})
+            'account_status':components['account']['status'],
+            'streams':dict(self.streams.health),'errors':{**self.errors,**({'telegram':self.telegram.error} if self.telegram.error else {})},
+            'telegram_configured':self.telegram.configured,'api_configured':self.gateway.configured,'settings':self.settings,'jobs':jobs,
+            'chart':{name:[x['close'] for x in rows[-60:]] for name,rows in list(self.bars.items())},'daily':daily})
+
+    def reconcile_async(self):
+        with self._workers_lock:
+            now=time.monotonic()
+            if self._reconciling or self.stop.is_set() or not self.gateway.configured:
+                return
+            if self._reconcile_attempt is not None and now-self._reconcile_attempt<5:
+                return
+            self._reconcile_attempt=now
+            self._reconciling=True
+
+        def run():
+            try:
+                if self.execution.reconcile():
+                    self.last_reconcile=time.time()
+                    self.errors.pop('reconciliation',None)
+                else:
+                    self.errors['reconciliation']='Còn lệnh chưa rõ hoặc Binance chưa phản hồi đối soát.'
+            except Exception:
+                LOG.exception('Đối soát Binance thất bại.')
+                self.errors['reconciliation']='Đối soát Binance thất bại.'
+            finally:
+                with self._workers_lock:
+                    self._reconciling=False
+
+        threading.Thread(target=run,name='reconciliation',daemon=True).start()
     def start(self):
         self.refresh_async()
         def loop():
@@ -381,9 +475,10 @@ class Service:
                             try: self.events.get_nowait()
                             except queue.Empty: break
                         if not self.loading and (time.time()-self.last_scan>15 or dirty): self.refresh_async()
-                        if self.gateway.configured and time.time()-self.last_reconcile>5:
-                            self.execution.reconcile(); self.last_reconcile=time.time()
+                        self.reconcile_async()
                     self.step()
+                    self._coordinator_at=time.monotonic()
+                    self.errors.pop('runtime',None)
                     self.report_errors()
                 except Exception as exc: LOG.exception('Coordinator cycle failed'); self.errors['runtime']=str(exc)
         for name,fn in [('coordinator',loop),('telegram',lambda:self.telegram_loop())]:
@@ -433,4 +528,5 @@ class Service:
         self.execution.account_at=now
     def job_status(self):
         from .backtest import job_status
-        return job_status(self.env.data)
+        with self.job_lock:
+            return job_status(self.env.data,self.jobs)

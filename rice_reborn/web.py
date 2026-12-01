@@ -7,7 +7,7 @@ from flask import Flask,abort,jsonify,redirect,render_template,request,session,u
 from werkzeug.security import check_password_hash
 from .config import RULE_VERSION,DEFAULT_RULES,symbol
 from .models import dec,wire
-from .execution import ACTIVE
+from .execution import ACTIVE,TradeConflict
 
 def create_web_app(service):
     app=Flask(__name__); holder={'service':service}; env=service.env
@@ -30,13 +30,15 @@ def create_web_app(service):
         return bool(session.get('authenticated') and hmac.compare_digest(session.get('auth_generation',''),auth_generation()))
     @app.before_request
     def protect():
-        session.setdefault('csrf',secrets.token_hex(32))
         if env.demo and not local(): abort(403,'Demo chỉ mở tại localhost.')
         if networks and not local():
             try: address=ipaddress.ip_address(request.remote_addr or '')
             except ValueError: abort(403)
             if not any(address in network for network in networks): abort(403)
-        if request.path not in ('/login','/healthz') and not request.path.startswith('/static/') and not authenticated():
+        if request.path=='/readyz' and not local(): abort(404)
+        if request.method in ('GET','HEAD') and request.path in ('/healthz','/readyz'): return
+        session.setdefault('csrf',secrets.token_hex(32))
+        if request.path!='/login' and not request.path.startswith('/static/') and not authenticated():
             if request.path.startswith('/api/'): abort(401,'Cần đăng nhập.')
             return redirect('/login')
         if request.method in ('POST','PUT','PATCH','DELETE'):
@@ -52,6 +54,8 @@ def create_web_app(service):
     def bad_request(exc): return jsonify(error=str(exc)),400
     @app.errorhandler(PermissionError)
     def forbidden(exc): return jsonify(error=str(exc)),403
+    @app.errorhandler(TradeConflict)
+    def trade_conflict(exc): return jsonify(error=str(exc)),409
     @app.errorhandler(RuntimeError)
     def runtime_error(exc): return jsonify(error=str(exc)),502
     from werkzeug.exceptions import HTTPException
@@ -77,6 +81,11 @@ def create_web_app(service):
     def index(): return render_template('index.html',csrf=session['csrf'],version=RULE_VERSION,demo=env.demo)
     @app.get('/healthz')
     def health(): return jsonify(ok=True,version=RULE_VERSION)
+    @app.get('/readyz')
+    def readiness():
+        service=svc()
+        ready=service.ready()
+        return jsonify(ok=ready,build=service.build),200 if ready else 503
     @app.get('/api/status')
     def status(): return jsonify(svc().snapshot())
     @app.route('/api/settings',methods=['GET','PUT'])
@@ -134,11 +143,12 @@ def create_web_app(service):
         if bool(key)!=bool(secret): raise ValueError('Binance cần cả key và secret.')
         if env.demo: raise ValueError('Demo không lưu API thật. Mở bản LIVE để cấu hình.')
         with old.lock:
+            if old is not svc(): abort(409,'Kết nối vừa thay đổi. Tải lại trạng thái trước khi lưu.')
             if any(o['status'] in ACTIVE and (o.get('broker_id') or o['status']=='UNKNOWN') for o in old.execution.orders('REAL')):
                 raise ValueError('Đang có lệnh REAL cần đối soát; chưa đổi kết nối.')
             old.set_bot('REAL',False); old.set_bot('PAPER',False); env.save_secrets(updates); old.close()
             from .service import Service
-            new=Service(env,recover_jobs=False); new.jobs=old.jobs
+            new=Service(env,recover_jobs=False); new.jobs=old.jobs; new.job_lock=old.job_lock
             # Watchlist/rule can follow a credential replacement; financial state cannot.
             if new.store.get('settings') is None: new.settings_save(old.settings)
             holder['service']=new; new.start()
@@ -162,10 +172,16 @@ def create_web_app(service):
     @app.post('/api/volume-scan')
     def volume_scan():
         d=request.get_json(); source=d.get('source','WATCHLIST'); n=int(d.get('count',20)); period=int(d.get('period',5)); threshold=float(d.get('threshold',20)); direction=d.get('direction','BOTH')
-        if not 1<=n<=100 or period not in (5,10) or threshold<=0 or direction not in ('UP','DOWN','BOTH'): raise ValueError('Tham số lọc volume không hợp lệ.')
+        if source not in ('WATCHLIST','LIQUIDITY') or not 1<=n<=100 or period not in (5,10) or threshold<=0 or direction not in ('UP','DOWN','BOTH'): raise ValueError('Tham số lọc volume không hợp lệ.')
         service=svc(); names=service.settings['watchlist'][:n]
         if source=='LIQUIDITY':
-            tickers=service.gateway.ticker(); names=[x['symbol'] for x in sorted(tickers,key=lambda x:float(x['quoteVolume']),reverse=True) if x['symbol'] in service.execution.instruments][:n]
+            if env.demo:
+                tickers=[{'symbol':name,'quoteVolume':rows[-2]['volume']*rows[-2]['close']}
+                         for name,rows in service.bars.items() if len(rows)>1]
+            else:
+                tickers=service.gateway.ticker()
+            names=[x['symbol'] for x in sorted(tickers,key=lambda x:float(x['quoteVolume']),reverse=True)
+                   if x['symbol'] in service.execution.instruments][:n]
         result=[]
         for name in names:
             bars=service.bars.get(name) or ([] if env.demo else service.gateway.klines(name,'1d',2*period+2))
