@@ -1,8 +1,10 @@
 """Isolated, cancellable backtest worker. It has no live credentials or notification path."""
+from bisect import bisect_left
 from copy import deepcopy
 from datetime import datetime,timezone
 from pathlib import Path
 import argparse,json,os,subprocess,sys,time,uuid
+from heapq import heappop,heappush
 from .config import validate_settings,RULE_VERSION
 from .models import DAY,dec,wire
 from .exchange import Binance
@@ -11,21 +13,46 @@ from .strategy import Strategy,market_context
 from .execution import Execution,ACTIVE
 from .portfolio import buy_budget,entry_block
 
+SIMULATION_VERSION='2'
+SIMULATION_ASSUMPTIONS=('Phí PAPER 0,1% USDT, trượt giá 0,05%. Tín hiệu tại lúc đóng nến dùng từ giá mở kế tiếp. '
+                        'Giá đi theo thứ tự mở → thấp → cao → đóng; thời điểm thấp/cao là giả định mô phỏng.')
+
 def atomic(path,value):
     temp=path.with_suffix('.tmp'); temp.write_text(json.dumps(wire(value),ensure_ascii=False,allow_nan=False),encoding='utf-8'); os.replace(temp,path)
 
-def job_status(data):
+def job_status(data,processes=None):
     directory=Path(data)/'backtests'
     if not directory.exists(): return []
+    if processes is not None:
+        for jobid,process in list(processes.items()):
+            code=process.poll()
+            if code is None: continue
+            path=directory/jobid/'job.json'
+            try:
+                job=json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(job,dict) and job.get('status') in ('QUEUED','RUNNING'):
+                    job.update(status='FAILED',message=f'Worker dừng trước khi hoàn tất (mã {code}).',finished_at=time.time())
+                    atomic(path,job)
+            except (FileNotFoundError,ValueError):
+                pass
+            except OSError:
+                continue
+            processes.pop(jobid,None)
     rows=[]
     for p in sorted(directory.glob('*/job.json'),key=lambda p:p.stat().st_mtime,reverse=True)[:20]:
         try:
-            value=json.loads(p.read_text(encoding='utf-8')); value.pop('settings',None); rows.append(value)
+            value=json.loads(p.read_text(encoding='utf-8'))
+            if not isinstance(value,dict) or 'status' not in value: continue
+            value.pop('settings',None); value.setdefault('simulation_version','1'); rows.append(value)
         except (OSError,ValueError): continue
     return rows
 
 def start_job(service,options):
-    if any(j['status'] in ('QUEUED','RUNNING') for j in service.job_status()): raise ValueError('Một backtest đang chạy; chờ hoàn tất hoặc hủy.')
+    with service.job_lock:
+        if any(j['status'] in ('QUEUED','RUNNING') for j in service.job_status()): raise ValueError('Một backtest đang chạy; chờ hoàn tất hoặc hủy.')
+        return launch_job(service,options)
+
+def launch_job(service,options):
     names=options.get('symbols',service.settings['watchlist'])
     from .config import symbol
     names=list(dict.fromkeys(symbol(x) for x in (names.split(',') if isinstance(names,str) else names)))
@@ -43,13 +70,17 @@ def start_job(service,options):
     settings['priority']={k:v for k,v in settings['priority'].items() if k in names}
     jobid=uuid.uuid4().hex; directory=service.env.data/'backtests'/jobid; directory.mkdir(parents=True)
     job={'id':jobid,'status':'QUEUED','symbols':names,'start':options['start'],'end':options['end'],'simulation':simulation,'capital':str(capital),
-         'progress':0,'created_at':time.time(),'rule_version':RULE_VERSION,'message':'Đang chuẩn bị dữ liệu','settings':settings}
+         'progress':0,'created_at':time.time(),'rule_version':RULE_VERSION,'simulation_version':SIMULATION_VERSION,'message':'Đang chuẩn bị dữ liệu','settings':settings}
     atomic(directory/'job.json',job)
     env={k:v for k,v in os.environ.items() if not k.startswith(('BINANCE_','TELEGRAM_','DNSE_','RICE_'))}
     flags={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}
-    log=open(directory/'worker.log','ab')
-    try: process=subprocess.Popen([sys.executable,'-m','rice_reborn.backtest',str(directory/'job.json')],env=env,stdout=log,stderr=log,**flags)
-    finally: log.close()
+    try:
+        with (directory/'worker.log').open('ab') as log:
+            process=subprocess.Popen([sys.executable,'-m','rice_reborn.backtest',str(directory/'job.json')],env=env,stdout=log,stderr=log,**flags)
+    except OSError as exc:
+        job.update(status='FAILED',message='Không khởi động được worker backtest.',finished_at=time.time())
+        atomic(directory/'job.json',job)
+        raise RuntimeError(job['message']) from exc
     service.jobs[jobid]=process
     return job
 
@@ -70,84 +101,114 @@ def download(gateway,name,interval,start,end,cancel=None):
         if nxt<=at: break
         at=nxt
 
+def replay_exit(ex,position,decision,price,now):
+    name=position['symbol']
+    instrument=ex.instruments[name]
+    exit_=ex.strategy.position(position,decision,ex.settings['rules'],instrument,price,now)
+    if exit_ and exit_['policy']=='ALERT' and exit_['reason'] in ('ARM','DYNAMIC'):
+        track=position['metrics'][exit_['reason']+':ALERT']
+        track.update(count=track['count']+1,anchor=float(price),peak=0)
+    ex.store.put('position',position['id'],position)
+    if not exit_ or exit_['policy']!='AUTO': return
+    if any(o['trade_id']==position['id'] and o['status'] in ACTIVE and o['side']=='SELL' for o in ex.orders()): return
+    quantity=dec(position['quantity'])
+    basis=dec(position['original']) if exit_['basis']=='ORIGINAL' else quantity
+    qty=instrument.rounded(min(quantity,basis*dec(exit_['pct'])/100),True)
+    try:
+        ex.create({'mode':'PAPER','symbol':name,'side':'SELL','quantity':str(qty),'trade_id':position['id'],
+                   'reason':exit_['reason'],'exit':exit_,'request_id':position['id']+exit_['occurrence']},'BOT')
+    except ValueError:
+        return  # Dust stays held and visible in the final result.
+    ex.process({position['id']:exit_},symbol=name)
+
+def replay_entry(ex,name,decision,price,day,market):
+    if decision.get('action')!='BUY': return
+    state=ex.strategy.memory(name,'PAPER',ex.clock()); cross=(decision.get('cross') or {}).get('id')
+    positions,orders=ex.positions(),ex.orders()
+    if cross in state['attempted'] or entry_block(ex.settings,name,positions,orders): return
+    ledger=ex.store.get('capital','PAPER:'+name,{})
+    budget=buy_budget(ex.settings,'PAPER',name,positions,orders,ex.available('PAPER'),market['state'],ledger)
+    quantity=ex.instruments[name].rounded(budget/(dec(price)*dec('1.002')),True)
+    try:
+        ex.create({'mode':'PAPER','symbol':name,'side':'BUY','quantity':str(quantity),
+                   'reason':'VA_ENTRY','request_id':'entry:'+name+':'+str(cross or day)},'BOT',decision)
+    except ValueError:
+        return
+    if not ledger: ex.store.put('capital','PAPER:'+name,{'ceiling':str(budget)})
+
 def simulate(job,directory,gateway=None):
     gateway=gateway or Binance(); settings=validate_settings(job['settings']); r=settings['rules']
-    if job['simulation']=='DAILY' and r['buy_confirmation_enabled']: raise ValueError('Dùng REPLAY phút để kiểm chứng chờ xác nhận BUY.')
+    replay=job['simulation']=='REPLAY'
+    if not replay and r['buy_confirmation_enabled']: raise ValueError('Dùng REPLAY phút để kiểm chứng chờ xác nhận BUY.')
+    interval_ms=60000 if replay else DAY
     instruments=gateway.instruments(); names=job['symbols']
     if any(n not in instruments for n in names): raise ValueError('Có cặp không còn TRADING; chưa có metadata lịch sử để mô phỏng.')
     start=int(datetime.strptime(job['start'],'%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()*1000)
     end=int(datetime.strptime(job['end'],'%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()*1000)+DAY-1
     store=Store(directory/'simulation.sqlite3'); strategy=Strategy(store); clock=[start/1000]
     ex=Execution(store,Binance(),strategy,clock=lambda:clock[0]); ex.settings=settings; ex.instruments=instruments; ex.bot['PAPER']=True
-    store.put('paper','cash',job['capital']); contexts={}; processed=0; total=0
+    store.put('paper','cash',job['capital']); processed=0; next_progress=0
     # One source iterator per symbol; merge by time without loading all minute history.
-    import heapq
-    sources={}; daily={}; heap=[]
+    sources={}; daily={}; daily_times={}; heap=[]
     context_bars=list(download(gateway,'BTCUSDT','1d',start-300*DAY,end,directory/'cancel'))
+    context_times=[row['open_time'] for row in context_bars]
     for name in names:
         daily[name]=list(download(gateway,name,'1d',start-300*DAY,end,directory/'cancel'))
-        if len([x for x in daily[name] if x['open_time']<start])<max(50,r['ma_period']): raise ValueError(name+': thiếu nến warmup.')
-        interval='1m' if job['simulation']=='REPLAY' else '1d'; it=iter(download(gateway,name,interval,start,end,directory/'cancel')); sources[name]=it
+        daily_times[name]=[row['open_time'] for row in daily[name]]
+        if bisect_left(daily_times[name],start)<max(50,r['ma_period']): raise ValueError(name+': thiếu nến warmup.')
+        it=iter(download(gateway,name,'1m' if replay else '1d',start,end,directory/'cancel')); sources[name]=it
         first=next(it,None)
-        if first: heapq.heappush(heap,(first['open_time'],name,first))
-    observations={}; partial={}; pending_decisions={}; recorded_days=set()
+        if first: heappush(heap,(first['open_time'],name,first))
+    observations={}; partial={}; recorded_days=set()
+    def priority(name): return name not in settings['priority'],name
     while heap:
-        at,name,row=heapq.heappop(heap); clock[0]=at/1000
-        if processed%100==0:
-            if (directory/'cancel').exists(): raise InterruptedError('Đã hủy theo yêu cầu.')
-            job.update(status='RUNNING',progress=round((at-start)/max(1,end-start)*100,1),message=f'{name} · {datetime.fromtimestamp(at/1000,timezone.utc):%Y-%m-%d %H:%M}')
+        if (directory/'cancel').exists(): raise InterruptedError('Đã hủy theo yêu cầu.')
+        at=heap[0][0]; day=at//DAY*DAY; rows={}
+        while heap and heap[0][0]==at:
+            _,name,row=heappop(heap); rows[name]=row
+        group=sorted(rows,key=priority)
+        if processed>=next_progress:
+            job.update(status='RUNNING',progress=round((at-start)/max(1,end-start)*100,1),message=f'{", ".join(group)} · {datetime.fromtimestamp(at/1000,timezone.utc):%Y-%m-%d %H:%M}')
             atomic(directory/'job.json',job)
-        processed+=1; ex.quotes[name]={'price':str(row['open']),'at':clock[0],'source':'REPLAY'}
-        # Entry intents created on the preceding observation execute at the next observed open.
-        ex.process(pending_decisions)
-        day=at//DAY*DAY
-        base=[x for x in daily[name] if x['open_time']<day]
-        if job['simulation']=='DAILY': working=[{**row,'closed':True}]; observation_at=(row['close_time'] or at+DAY-1)/1000
-        else:
-            p=partial.get(name)
-            if not p or p['open_time']!=day: p={**row,'open_time':day,'closed':False,'volume':0}
-            p.update(high=max(p['high'],row['high']),low=min(p['low'],row['low']),close=row['close'],volume=p['volume']+row['volume']); partial[name]=p
-            working=[dict(p)]; observation_at=(at+59999)/1000
-        clock[0]=observation_at
-        ex.quotes[name]={'price':str(row['close']),'at':clock[0],'source':'REPLAY'}
-        observed=base if job['simulation']=='REPLAY' and settings['signal_mode']=='CLOSED' else base+working
-        d=strategy.observe(name,'PAPER',observed[-300:],r,instruments[name],clock[0],max_gap=70 if job['simulation']=='REPLAY' else 310); observations[name]=d
-        for p in ex.positions('PAPER'):
-            if p['symbol']!=name: continue
-            # Conservative OHLC path; it cannot reconstruct intra-minute tick order.
-            for price in (row['open'],row['low'],row['high'],row['close']):
-                ex.quotes[name]={'price':str(price),'at':clock[0],'source':'REPLAY'}
-                exit_=strategy.position(p,d,r,instruments[name],price,clock[0]); store.put('position',p['id'],p)
-                if not exit_: continue
-                pending_decisions[p['id']]=exit_
-                if exit_['policy']=='ALERT':
-                    if exit_['reason'] in ('ARM','DYNAMIC'):
-                        track=p['metrics'][exit_['reason']+':ALERT']; track.update(count=track['count']+1,anchor=float(price),peak=0); store.put('position',p['id'],p)
-                    continue
-                if any(o['trade_id']==p['id'] and o['status'] in ACTIVE and o['side']=='SELL' for o in ex.orders()): continue
-                qty=instruments[name].rounded(min(dec(p['quantity']),dec(p['original'] if exit_['basis']=='ORIGINAL' else p['quantity'])*dec(exit_['pct'])/100),True)
-                try:
-                    ex.create({'mode':'PAPER','symbol':name,'side':'SELL','quantity':str(qty),'trade_id':p['id'],'reason':exit_['reason'],'exit':exit_,'request_id':p['id']+exit_['occurrence']},'BOT')
-                    ex.process(pending_decisions); p=store.get('position',p['id'])
-                    if dec(p['quantity'])==0: break
-                except ValueError: pass  # Dust stays held and visible in the final result.
-        ex.quotes[name]={'price':str(row['close']),'at':clock[0],'source':'REPLAY'}
-        state=strategy.memory(name,'PAPER',clock[0]); cross=(d.get('cross') or {}).get('id')
-        if d.get('action')=='BUY' and cross not in state['attempted'] and not any(p['symbol']==name for p in ex.positions()) and not any(o['symbol']==name and o['status'] in ACTIVE for o in ex.orders()):
-            btc=market_context([x for x in context_bars if x['open_time']<day][-300:],r)
-            ledger=store.get('capital','PAPER:'+name,{})
-            budget=buy_budget(settings,'PAPER',name,ex.positions(),ex.orders(),ex.available('PAPER'),btc['state'],ledger)
-            if not entry_block(settings,name,ex.positions(),ex.orders()):
-                q=instruments[name].rounded(budget/(dec(row['close'])*dec('1.002')),True)
-                try:
-                    ex.create({'mode':'PAPER','symbol':name,'side':'BUY','quantity':str(q),'reason':'VA_ENTRY','request_id':'entry:'+name+':'+str(cross or day)},'BOT',d)
-                    if not ledger: store.put('capital','PAPER:'+name,{'ceiling':str(budget)})
-                except ValueError: pass
-        if (name,day) not in recorded_days or d.get('action')=='BUY':
-            store.event(f'observe:{name}:{at}','OBSERVATION',d,'PAPER',name,clock[0]); recorded_days.add((name,day))
-        nxt=next(sources[name],None)
-        if nxt: heapq.heappush(heap,(nxt['open_time'],name,nxt))
-    fills=list(reversed(store.history('FILL',limit=500)))
+            next_progress=processed+100
+        processed+=len(group)
+        # All symbols see the same phase before advancing to the next. Use only indicators known before the bar.
+        for field,offset in (('open',0),('low',interval_ms//3),('high',interval_ms*2//3),('close',interval_ms-1)):
+            clock[0]=(at+offset)/1000
+            for name in group:
+                ex.quotes[name]={'price':str(rows[name][field]),'at':clock[0],'source':'REPLAY'}
+                if field=='open': ex.process(symbol=name)
+            for position in sorted(ex.positions('PAPER'),key=lambda p:priority(p['symbol'])):
+                name=position['symbol']
+                if name in rows: replay_exit(ex,position,observations.get(name,{}),rows[name][field],clock[0])
+        day_closed=at+interval_ms==day+DAY
+        btc=None
+        for name in group:
+            row=rows[name]
+            cut=bisect_left(daily_times[name],day)
+            observed=daily[name][max(0,cut-300):cut]
+            if not replay:
+                observed.append({**row,'closed':True})
+            else:
+                session=partial.get(name)
+                if not session or session['open_time']!=day: session={**row,'open_time':day,'closed':False,'volume':0}
+                session.update(high=max(session['high'],row['high']),low=min(session['low'],row['low']),close=row['close'],volume=session['volume']+row['volume'])
+                partial[name]=session
+                if day_closed and cut<len(daily[name]) and daily_times[name][cut]==day:
+                    observed.append(daily[name][cut])
+                elif settings['signal_mode']=='REALTIME':
+                    observed.append(session)
+            decision=strategy.observe(name,'PAPER',observed[-300:],r,instruments[name],clock[0],max_gap=70 if replay else 310)
+            observations[name]=decision
+            if decision.get('action')=='BUY':
+                if btc is None:
+                    cut=bisect_left(context_times,day+(DAY if day_closed else 0))
+                    btc=market_context(context_bars[max(0,cut-300):cut],r)
+                replay_entry(ex,name,decision,row['close'],day,btc)
+            if (name,day) not in recorded_days or decision.get('action')=='BUY':
+                store.event(f'observe:{name}:{at}','OBSERVATION',decision,'PAPER',name,clock[0]); recorded_days.add((name,day))
+            nxt=next(sources[name],None)
+            if nxt: heappush(heap,(nxt['open_time'],name,nxt))
     # Export full history, not the bounded UI page.
     with store.transaction() as db:
         fills=[{**dict(x),'payload':json.loads(x['payload'])} for x in db.execute('SELECT * FROM events WHERE kind="FILL" ORDER BY seq')]
@@ -156,7 +217,7 @@ def simulate(job,directory,gateway=None):
         path=directory/f'{name}_BACKTEST_{job["start"]}_{job["end"]}.xlsx'; export_excel(path,name,fills,job,store); outputs.append(path.name)
     positions=ex.positions(); nav=ex.balance('PAPER')+sum((dec(p['quantity'])*dec(ex.quotes[p['symbol']]['price']) for p in positions),dec(0))
     return {'fills':len(fills),'ending_nav':str(nav),'pnl':str(nav-dec(job['capital'])),'open_positions':wire(positions),'files':outputs,'observations':processed,
-            'assumptions':'PAPER fee 0.1% USDT, slippage 0.05%; DAILY/1M OHLC conservative path, no tick reconstruction; không chứng minh giá khớp LIVE.'}
+            'simulation_version':SIMULATION_VERSION,'assumptions':SIMULATION_ASSUMPTIONS}
 
 def export_excel(path,name,fills,job,store):
     from openpyxl import load_workbook
@@ -184,7 +245,9 @@ def export_excel(path,name,fills,job,store):
             float(p['entry'])*(1+m.get('mfe',0)/100),None,protect.get('trigger'),r['normal_arm_pct'],protect.get('stage'),r['normal_giveback_pct'],
             float(fees) if fees is not None else None,float(pnl) if pnl is not None else None,float(pnl/spent*100) if pnl is not None and spent else None,'ĐÃ ĐÓNG' if dec(p['quantity'])==0 else 'CÒN GIỮ'])
     last_trade=ws.max_row; ws.append([]); ws.append(['INFO','KẾT QUẢ'])
-    for label,value in [('Kỳ test',job['start']+' → '+job['end']),('Nguồn test','Binance '+job['simulation']+' · '+RULE_VERSION),('Vốn test',job['capital']+' USDT'),('Lệnh mua/bán',str(sum(1 for f in fills if f['symbol']==name))),('Giả định','Fee 0.1% USDT, slippage 0.05%; OHLC bảo thủ; không tái dựng tick')]: ws.append([label,value])
+    for label,value in [('Kỳ test',job['start']+' → '+job['end']),('Nguồn test','Binance '+job['simulation']+' · '+RULE_VERSION),
+                        ('Phiên bản mô phỏng',SIMULATION_VERSION),('Vốn test',job['capital']+' USDT'),
+                        ('Lệnh mua/bán',str(sum(1 for f in fills if f['symbol']==name))),('Giả định',SIMULATION_ASSUMPTIONS)]: ws.append([label,value])
     ws.append([]); ws.append(['NGÀY','GIỜ','MỐC THỰC TẾ','GIÁ',f'EMA{r["buy_ema_fast"]}',f'EMA{r["buy_ema_slow"]}','RSI','RSI TRƯỚC','NGÀY RSI TRƯỚC','WHIPSAW','BOT','LÝ DO'])
     seen=set()
     with store.transaction() as db:

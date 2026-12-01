@@ -2,12 +2,17 @@
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const csrf=$('meta[name=csrf-token]').content;
 const uid=()=>globalThis.crypto?.randomUUID?globalThis.crypto.randomUUID():Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
-let state=null, mode=document.body.dataset.demo==='true'?'PAPER':'REAL', selected='BTCUSDT', modalName='', polling=false, requestId=uid(), historyOffset=0;
+let state=null, mode=document.body.dataset.demo==='true'?'PAPER':'REAL', selected='BTCUSDT', modalName='', polling=false, connected=false, historyOffset=0;
 const side='BUY';
 let autoTicket={key:'',at:0,quantity:null,reason:''}, autoBusy=false;
 let entryProtect=false, entryE=false, infoTab='preview', previewTab='overview', lastLogRead=0, selectionAnchor=null;
+let ticketRevision=0, bookRevision=0, buying=false, buyRetry=null, preparingSell=false;
 const selectedRows=new Set();
 const activeOrder=o=>!['FILLED','CANCELED','CANCELLED','REJECTED','EXPIRED'].includes(o.status);
+const actionableOrder=o=>o.source!=='EXTERNAL'&&['PENDING','NEW','PARTIALLY_FILLED','WAITING_BALANCE','PAUSED'].includes(o.status)
+ &&(o.mode!=='REAL'||!['NEW','PARTIALLY_FILLED'].includes(o.status)||!!o.broker_id);
+const canTrade=(book=mode)=>connected&&!!state&&(book==='PAPER'||state.capabilities.trade);
+const canCancel=(book=mode)=>connected&&!!state&&(book==='PAPER'||(state.capabilities.can_cancel??state.capabilities.trade));
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num=(v,d=2)=>v===null||v===undefined||!Number.isFinite(Number(v))?'—':Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
 const qty=v=>v===null||v===undefined?'—':Number(v).toLocaleString('en-US',{maximumFractionDigits:8});
@@ -16,7 +21,13 @@ const signed=(v,d=2)=>v===null||v===undefined?'—':(Number(v)>0?'+':'')+num(v,d
 const color=v=>Number(v)>0?'positive':Number(v)<0?'negative':'';
 const date=v=>v?new Date(v*1000).toLocaleString('vi-VN',{timeZone:'Asia/Bangkok',hour12:false}):'—';
 function toast(text,error=false){const e=$('#toast');e.textContent=text;e.hidden=false;e.classList.toggle('error-text',error);clearTimeout(toast.timer);toast.timer=setTimeout(()=>e.hidden=true,7000);}
-async function api(path,method='GET',data){const r=await fetch(path,{method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:data===undefined?undefined:JSON.stringify(data)});if(r.status===401){location.href='/login';throw Error('Cần đăng nhập.');}const result=await r.json();if(!r.ok)throw Error(result.error||'Yêu cầu không thành công.');return result;}
+async function api(path,method='GET',data){
+ const response=await fetch(path,{method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:data===undefined?undefined:JSON.stringify(data)});
+ if(response.status===401)location.href='/login';
+ const result=await response.json().catch(()=>null);
+ if(!response.ok||result===null)throw Object.assign(Error(result?.error||'Yêu cầu không thành công.'),{status:result===null&&response.ok?undefined:response.status});
+ return result;
+}
 
 function askDialog(message,value,question=false){
  const dialog=document.querySelector('#confirm-modal');
@@ -34,31 +45,50 @@ function askInput(message,value){return askDialog(message,value,true);}
 
 function setText(id,value){const e=$(id);if(e)e.textContent=value;}
 function decision(){return state?.decisions?.[mode]?.[selected]||{};}
-async function poll(){if(polling)return;polling=true;try{state=await api('/api/status');render();if(modalName==='backtest')renderJobs();}catch(e){setText('#health-title','MẤT KẾT NỐI · '+e.message);}finally{polling=false;}}
+async function poll(){
+ if(polling)return;
+ polling=true;
+ try{state=await api('/api/status');connected=true;render();if(modalName==='backtest')renderJobs();if(modalName==='health')renderHealth();}
+ catch(e){
+  connected=false;renderTradeControls();syncSelection();
+  $$('#running-table button[data-sell], #running-table button[data-cancel], #running-table button[data-replace]').forEach(b=>b.disabled=true);
+  setText('#health-title','MẤT KẾT NỐI · '+e.message);
+  setText('#preview-status','MẤT KẾT NỐI');
+  if(modalName==='health')renderHealth();
+ }finally{polling=false;}
+}
+function renderTradeControls(){
+ $('#submit-order').disabled=buying||!selected||!canTrade();
+ $('#bot-toggle').disabled=!connected||!(state?.bot[mode]||canTrade());
+}
+function syncSymbolOptions(){
+ const names=[...new Set([...state.settings.watchlist,...state.positions.map(p=>p.symbol)])];
+ const selector=$('#order-symbol');
+ if([...selector.options].map(x=>x.value).join()!==names.join())selector.innerHTML=names.map(x=>`<option>${esc(x)}</option>`).join('');
+ if(!names.includes(selected))setSelectedSymbol(names[0]||'');
+ selector.value=selected;
+}
 function render() {
+ syncSymbolOptions();
  const ps=state.positions.filter(p=>p.mode===mode), os=state.orders.filter(o=>o.mode===mode), q=state.quotes[selected], d=decision(), m=d.marks||{}, r=state.settings.rules;
  for(const prefix of ['mode','book'])for(const book of ['REAL','PAPER'])$('#'+prefix+'-'+book.toLowerCase()).classList.toggle('active',mode===book);
  const nav=mode==='REAL'?Number(state.nav):Number(state.paper_cash)+ps.reduce((sum,p)=>sum+Number(p.quantity)*Number(p.price||p.entry),0);
  $('#nav-value').innerHTML=num(nav)+'<small>USDT</small>';
- const current=mode==='PAPER'||state.account_status==='CURRENT';
- setText('#account-status',mode==='PAPER'?'MÔ PHỎNG':current?'BACKEND · OK':state.account_status==='STALE'?'DỮ LIỆU CŨ':'CHƯA CÓ API');
+ setText('#account-status',mode==='PAPER'?'MÔ PHỎNG':componentStatus({status:state.account_status}));
  setText('#account-book',mode);setText('#position-count',ps.length+' vị thế');
  setText('#free-cash',num(mode==='REAL'?state.holdings.find(x=>x.asset==='USDT')?.free:state.paper_cash));
  const pnl=ps.some(p=>p.pnl===null)?null:ps.reduce((sum,p)=>sum+Number(p.pnl),0);
  setText('#unrealized',signed(pnl));$('#unrealized').className=color(pnl);
  const fees={};ps.forEach(p=>Object.entries(p.fees||{}).forEach(([asset,value])=>fees[asset]=(fees[asset]||0)+Number(value)));
  setText('#fees-value',Object.entries(fees).map(([asset,value])=>qty(value)+' '+asset).join(' · ')||'0');
- const canTrade=mode==='PAPER'||state.capabilities.trade;
+ const tradeAllowed=canTrade();
  setText('#api-rights',state.demo?'DEMO · READ ONLY':state.capabilities.status);
- setText('#trade-lock',canTrade?mode==='PAPER'?'PAPER':'SPOT TRADE':'CHỈ ĐỌC');
- $('#submit-order').disabled=!canTrade;$('#bot-toggle').disabled=!canTrade;
+ setText('#trade-lock',tradeAllowed?mode==='PAPER'?'PAPER':'SPOT TRADE':canCancel()?'CHỈ HỦY':'CHỈ ĐỌC');
+ renderTradeControls();
  $('#bot-toggle').className=state.bot[mode]?'bot-on':'bot-off';
  setText('#bot-toggle','BOT · '+(state.bot[mode]?'ON':'OFF'));setText('#bot-status','BOT · '+(state.bot[mode]?'ON':'OFF'));
- setText('#order-hint',mode==='PAPER'?'PAPER · phí mô phỏng 0,1%, trượt giá 0,05%.':canTrade?'REAL · gửi Binance sau khi xác nhận.':'API Read: theo dõi/thông báo; đặt, sửa, hủy REAL cần quyền Spot Trade.');
+ setText('#order-hint',mode==='PAPER'?'PAPER · phí mô phỏng 0,1%, trượt giá 0,05%.':tradeAllowed?'REAL · gửi Binance sau khi xác nhận.':canCancel()?'Tài khoản chưa sẵn sàng đặt lệnh. Có thể hủy lệnh đang chờ.':'Đặt, sửa và hủy lệnh REAL cần quyền Spot Trade.');
  setText('#telegram-status',state.telegram_configured?(state.settings.telegram_enabled?'TELEGRAM ON':'TELEGRAM OFF'):'TELEGRAM CHƯA CẤU HÌNH');
- const names=[...new Set([...state.settings.watchlist,...state.positions.map(p=>p.symbol)])], selector=$('#order-symbol');
- if([...selector.options].map(x=>x.value).join()!==names.join())selector.innerHTML=names.map(x=>`<option>${esc(x)}</option>`).join('');
- selector.value=selected;
  setText('#quantity-unit',selected.replace(/USDT$/,''));setText('#market-symbol',selected.replace(/USDT$/,'')+' / USDT');
  setText('#market-price',price(q?.price));setText('#market-source',q?.source||'CHỜ GIÁ');
  const day=state.daily?.[selected], today=Math.floor(Date.now()/86400000)*86400000, validDay=day?.open_time===today;
@@ -91,7 +121,8 @@ function render() {
  const errors=Object.entries(state.errors);
  setText('#errors',errors.map(([key,value])=>key+': '+value).join(' · '));
  setText('#health-title',state.loading?'ĐANG ĐỒNG BỘ':errors.length?'CẦN KIỂM TRA':'BACKEND OK');
- setText('#health-time',state.demo?'DEMO · OFFLINE':Object.entries(state.streams).map(([key,value])=>key+': '+value).join(' · ')||'REST · CHỜ WS');
+ const {market,account}=state.components||{};
+ setText('#health-time',state.demo?'DEMO · OFFLINE':market&&account?'GIÁ '+componentStatus(market)+' · TÀI KHOẢN '+componentStatus(account):Object.entries(state.streams).map(([key,value])=>key+': '+value).join(' · ')||'REST · CHỜ WS');
  if(infoTab!=='preview'&&Date.now()-lastLogRead>5000)loadSystemLog();
 }
 function table(headers,rows){return `<table><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>`;}
@@ -103,9 +134,16 @@ function fitPreview(){
  if(right.style.getPropertyValue('--system-height')!==value)right.style.setProperty('--system-height',value);
 }
 function positionLevels(p){const r={...state.settings.rules,...p.overrides}, entry=Number(p.entry);return {r,sl:Number(p.sl_price)>0?Number(p.sl_price):entry*(1+r.initial_sl_pct/100),tp:Number(p.tp_price)>0?Number(p.tp_price):entry*(1+r.take_profit_pct/100)};}
+function selectCheckbox(id,label){
+ return '<input type="checkbox" data-row-select aria-label="'+esc(label)+'" '+(selectedRows.has(id)?'checked':'')+'>';
+}
+function orderRoute(o){return o.local_trigger&&!o.broker_id?'LIMIT KÍCH HOẠT':o.type;}
 function renderTable(ps,os){
  const orders=os.filter(activeOrder), ids=new Set([...ps.map(p=>'p:'+p.id),...orders.map(o=>'o:'+o.id)]);
  for(const id of selectedRows)if(!ids.has(id))selectedRows.delete(id);
+ const wrapper=$('#running-table'), focused=document.activeElement;
+ const focusedRow=wrapper.contains(focused)&&focused.closest('tr[data-row]');
+ const focusIndex=focusedRow?[...focusedRow.querySelectorAll('button,input')].indexOf(focused):-1;
  const headers=['Ticket','Thời gian','Lệnh / Vị thế','SL / TP / PROTECT','Phí mua / bán','Rủi ro/Kỳ vọng (%)','PnL giữ / chốt · MAE / MFE','Trạng thái','BOT','Override','STT'];
  let index=0;
  const rows=ps.map(p=>{
@@ -113,67 +151,126 @@ function renderTable(ps,os){
   const fees=Object.entries(p.fees||{}).map(([asset,value])=>qty(value)+' '+asset).join(' + ')||'CHƯA CÓ DỮ LIỆU PHÍ';
   const status=p.exit?.reason?`${p.exit.reason} · ${p.exit.policy}`:p.managed?'ĐANG THEO DÕI':'CHƯA NHẬN QUẢN LÝ';
   const id='p:'+p.id;
-  return `<tr data-row="${esc(id)}" data-symbol="${esc(p.symbol)}" class="${Number(p.pnl)>0?'profit':Number(p.pnl)<0?'loss':''} ${selectedRows.has(id)?'row-selected':''}"><td class="ticket-cell">#${esc(p.id.slice(0,12))}</td><td>${date(p.opened_at)}</td><td><strong>BUY ${esc(p.symbol)}</strong> · KL ${qty(p.quantity)}/${qty(p.original)} @ ${p.cost_known?price(p.entry):'THIẾU VỐN'}<small>${esc(p.mode)} · ${esc(p.source||'BOT')} · ${num(Number(p.quantity)*Number(p.entry))} USDT</small></td><td>SL ${p.sl_enabled?price(sl):'OFF'} · TP ${p.tp_enabled?price(tp):'OFF'}<small>PROTECT ${p.protect_enabled?protect?esc(protect.stage+' '+protect.policy)+' @ '+price(protect.trigger):'CHỜ':'OFF'} · E ${p.e_enabled?esc(r.indicator_exit_policy):'OFF'}</small></td><td>${esc(fees)}<small>${p.fees_pending?'THIẾU PHÍ':p.fees_estimated?'PHÍ QUY ĐỔI ƯỚC TÍNH':Object.keys(p.fees||{}).length?'ĐÃ GHI PHÍ THỰC THU':'THIẾU NGUỒN PHÍ'}</small></td><td>R ${num(risk)}% · E ${num(expected)}%<small>${risk>0?'1:'+num(expected/risk):'—'}</small></td><td>PnL GIỮ <strong>${signed(p.pnl)} USDT (${signed(p.profit_pct)}%)</strong><small>GIỮ TRƯỚC PHÍ · CHỐT RÒNG ${p.fees_pending?'THIẾU PHÍ':signed(p.realized_net||0)} · MAE ${signed(p.metrics?.mae)}% / MFE ${signed(p.metrics?.mfe)}%</small></td><td>${esc(status)}<small>CÒN GIỮ ${qty(p.quantity)} · GIÁ ${price(p.price)}</small><small>${esc(r.normal_policy)} ARM · ${esc(r.dynamic_policy)} DYN · ${p.auto_sell?'TỰ BÁN ON':'TỰ BÁN OFF'}</small></td><td><button data-position="${esc(p.id)}">${p.bot_trade&&p.managed?'CHO PHÉP':'TẠM DỪNG'}</button><small>BOT ${state.bot[mode]?'ON':'OFF'}</small></td><td><button data-position="${esc(p.id)}">THIẾT LẬP</button><small><button data-sell="${esc(p.id)}" ${mode==='REAL'&&!state.capabilities.trade?'disabled':''}>BÁN</button></small></td><td>${++index}</td></tr>`;
+  return `<tr data-row="${esc(id)}" data-symbol="${esc(p.symbol)}" class="${Number(p.pnl)>0?'profit':Number(p.pnl)<0?'loss':''} ${selectedRows.has(id)?'row-selected':''}"><td class="ticket-cell">${selectCheckbox(id,'Chọn vị thế '+p.symbol+' '+p.id.slice(0,8))} #${esc(p.id.slice(0,12))}</td><td>${date(p.opened_at)}</td><td><strong>BUY ${esc(p.symbol)}</strong> · KL ${qty(p.quantity)}/${qty(p.original)} @ ${p.cost_known?price(p.entry):'THIẾU VỐN'}<small>${esc(p.mode)} · ${esc(p.source||'BOT')} · ${num(Number(p.quantity)*Number(p.entry))} USDT</small></td><td>SL ${p.sl_enabled?price(sl):'OFF'} · TP ${p.tp_enabled?price(tp):'OFF'}<small>PROTECT ${p.protect_enabled?protect?esc(protect.stage+' '+protect.policy)+' @ '+price(protect.trigger):'CHỜ':'OFF'} · E ${p.e_enabled?esc(r.indicator_exit_policy):'OFF'}</small></td><td>${esc(fees)}<small>${p.fees_pending?'THIẾU PHÍ':p.fees_estimated?'PHÍ QUY ĐỔI ƯỚC TÍNH':Object.keys(p.fees||{}).length?'ĐÃ GHI PHÍ THỰC THU':'THIẾU NGUỒN PHÍ'}</small></td><td>R ${num(risk)}% · E ${num(expected)}%<small>${risk>0?'1:'+num(expected/risk):'—'}</small></td><td>PnL GIỮ <strong>${signed(p.pnl)} USDT (${signed(p.profit_pct)}%)</strong><small>GIỮ TRƯỚC PHÍ · CHỐT RÒNG ${p.fees_pending?'THIẾU PHÍ':signed(p.realized_net||0)} · MAE ${signed(p.metrics?.mae)}% / MFE ${signed(p.metrics?.mfe)}%</small></td><td>${esc(status)}<small>CÒN GIỮ ${qty(p.quantity)} · GIÁ ${price(p.price)}</small><small>${esc(r.normal_policy)} ARM · ${esc(r.dynamic_policy)} DYN · ${p.auto_sell?'TỰ BÁN ON':'TỰ BÁN OFF'}</small></td><td><button data-position="${esc(p.id)}">${p.bot_trade&&p.managed?'CHO PHÉP':'TẠM DỪNG'}</button><small>BOT ${state.bot[mode]?'ON':'OFF'}</small></td><td><button data-position="${esc(p.id)}">THIẾT LẬP</button><small><button data-sell="${esc(p.id)}" ${!canTrade()||preparingSell?'disabled':''}>BÁN</button></small></td><td>${++index}</td></tr>`;
  });
- for(const o of orders){const id='o:'+o.id;rows.push(`<tr data-row="${esc(id)}" data-symbol="${esc(o.symbol)}" class="${o.source==='EXTERNAL'?'external':'pending'} ${selectedRows.has(id)?'row-selected':''}"><td class="ticket-cell">#${esc(o.id.slice(0,12))}</td><td>${date(o.created_at)}</td><td><strong>${esc(o.side)} ${esc(o.symbol)}</strong> · KL ${qty(o.filled)}/${qty(o.quantity)}<small>${esc(o.type)} @ ${price(o.price)} · ${esc(o.source)}</small></td><td>—</td><td>THEO KHỚP THỰC TẾ</td><td>—</td><td>CHỜ KHỚP<small>CÒN ${qty(o.remaining)}</small></td><td>${esc(o.status)}<small>${esc(o.result||'')}</small><small>${esc(o.reason||'')}</small></td><td>${o.source==='BOT'?'BOT':'TAY'}</td><td>${o.source==='EXTERNAL'?'NGOÀI APP':`<button data-cancel="${esc(o.id)}" ${mode==='REAL'&&!state.capabilities.trade?'disabled':''}>HỦY</button>${o.type==='LIMIT'?` <button data-replace="${esc(o.id)}">SỬA</button>`:''}`}</td><td>${++index}</td></tr>`);}
+ for(const o of orders){const id='o:'+o.id;rows.push(`<tr data-row="${esc(id)}" data-symbol="${esc(o.symbol)}" class="${o.source==='EXTERNAL'?'external':'pending'} ${selectedRows.has(id)?'row-selected':''}"><td class="ticket-cell">${selectCheckbox(id,'Chọn lệnh '+o.symbol+' '+o.id.slice(0,8))} #${esc(o.id.slice(0,12))}</td><td>${date(o.created_at)}</td><td><strong>${esc(o.side)} ${esc(o.symbol)}</strong> · KL ${qty(o.filled)}/${qty(o.quantity)}<small>${esc(orderRoute(o))} @ ${price(o.price)} · ${esc(o.source)}</small></td><td>—</td><td>THEO KHỚP THỰC TẾ</td><td>—</td><td>CHỜ KHỚP<small>CÒN ${qty(o.remaining)}</small></td><td>${esc(o.status)}<small>${esc(o.result||'')}</small><small>${esc(o.reason||'')}</small></td><td>${o.source==='BOT'?'BOT':'TAY'}</td><td>${o.source==='EXTERNAL'?'NGOÀI APP':`<button data-cancel="${esc(o.id)}" ${!canCancel()||!actionableOrder(o)?'disabled':''}>HỦY</button>${o.type==='LIMIT'?` <button data-replace="${esc(o.id)}" ${!canTrade()||!actionableOrder(o)||Number(o.remaining)<=0?'disabled':''}>SỬA</button>`:''}`}</td><td>${++index}</td></tr>`);}
  for(const name of state.settings.watchlist.filter(name=>!ps.some(p=>p.symbol===name)&&!orders.some(o=>o.symbol===name))){const d=state.decisions[mode][name]||{};rows.push(`<tr class="reference" data-symbol="${esc(name)}"><td class="ticket-cell">THAM KHẢO</td><td>${d.cross?date(d.cross.at):'—'}</td><td><button data-select="${esc(name)}">${esc(name)}</button><small>GIÁ ${price(state.quotes[name]?.price)} · ${esc(state.settings.priority[name]?.mode||'THƯỜNG')}</small></td><td>THEO RULE VA</td><td>CHƯA MUA</td><td>—</td><td>—</td><td>${esc(d.reason||'CHỜ DỮ LIỆU')}<small>EMA ${price(d.marks?.buy_fast)} / ${price(d.marks?.buy_slow)} · RSI ${num(d.marks?.rsi)}</small></td><td>${state.bot[mode]?'BOT ON':'BOT OFF'}</td><td><button data-select="${esc(name)}">XEM</button></td><td>${++index}</td></tr>`);}
- $('#running-table').innerHTML=rows.length?table(headers,rows):'<div class="empty-state">Chưa có lệnh hoặc vị thế trong sổ '+mode+'</div>';
- setText('#running-count',ps.length+orders.length);setText('#book-label',mode);setText('#table-summary',ps.length+' vị thế · '+orders.length+' lệnh chờ · '+selectedRows.size+' đã chọn');
- $('#cancel-selected').disabled=!os.some(o=>selectedRows.has('o:'+o.id)&&activeOrder(o)&&o.source!=='EXTERNAL')||(mode==='REAL'&&!state.capabilities.trade);
- $('#sell-selected').disabled=!ps.some(p=>selectedRows.has('p:'+p.id))||(mode==='REAL'&&!state.capabilities.trade);
+ wrapper.innerHTML=rows.length?table(headers,rows):'<div class="empty-state">Chưa có lệnh hoặc vị thế trong sổ '+mode+'</div>';
+ if(focusIndex>=0){
+  const row=$$('#running-table tr[data-row]').find(r=>r.dataset.row===focusedRow.dataset.row);
+  const next=row?.querySelectorAll('button,input')[focusIndex];
+  (next&&!next.disabled?next:wrapper).focus({preventScroll:true});
+ }
+ setText('#running-count',ps.length+orders.length);setText('#book-label',mode);
+ syncSelection(ps,os);
 }
-function syncSelection(){
- if(!state)return;const ps=state.positions.filter(p=>p.mode===mode),os=state.orders.filter(o=>o.mode===mode);
- $$('#running-table tr[data-row]').forEach(row=>row.classList.toggle('row-selected',selectedRows.has(row.dataset.row)));
+function syncSelection(ps=state?.positions.filter(p=>p.mode===mode),os=state?.orders.filter(o=>o.mode===mode)){
+ if(!state)return;
+ $$('#running-table tr[data-row]').forEach(row=>{
+  const chosen=selectedRows.has(row.dataset.row);
+  row.classList.toggle('row-selected',chosen);
+  row.querySelector('[data-row-select]').checked=chosen;
+ });
  setText('#table-summary',ps.length+' vị thế · '+os.filter(activeOrder).length+' lệnh chờ · '+selectedRows.size+' đã chọn');
- $('#cancel-selected').disabled=!os.some(o=>selectedRows.has('o:'+o.id)&&activeOrder(o)&&o.source!=='EXTERNAL')||(mode==='REAL'&&!state.capabilities.trade);
- $('#sell-selected').disabled=!ps.some(p=>selectedRows.has('p:'+p.id))||(mode==='REAL'&&!state.capabilities.trade);
+ $('#cancel-selected').disabled=!canCancel()||!os.some(o=>selectedRows.has('o:'+o.id)&&actionableOrder(o));
+ $('#sell-selected').disabled=!canTrade()||preparingSell||!ps.some(p=>selectedRows.has('p:'+p.id));
 }
-function selectSymbol(name){const form=$('#order-form').elements;if(name!==selected)form.price.value='';selected=name;requestId=uid();form.quantity.value='';if(state)render();}
+function invalidateTicket(){ticketRevision++;buyRetry=null;}
+function resetTicketPricing(){
+ const form=$('#order-form').elements;
+ form.price.value='';form.quantity.value='';
+ autoTicket={key:'',at:0,quantity:null,reason:''};
+ $('#auto-quantity').removeAttribute('title');
+ invalidateTicket();
+}
+function setSelectedSymbol(name){
+ if(name!==selected){selected=name;resetTicketPricing();}
+}
+function selectSymbol(name){setSelectedSymbol(name);if(state)render();}
 function updateEstimate(){
  if(!state)return;
  const f=$('#order-form').elements, r=state.settings.rules, live=Number(state.quotes[selected]?.price), entry=f.type.value==='MARKET'?live:Number(f.price.value), cached=autoTicket.key===autoTicketKey()?autoTicket.quantity:null, quantity=Number(f.quantity.value||cached||0), notional=entry*quantity;
  f.price.disabled=f.type.value==='MARKET';f.take_profit.disabled=side==='SELL';f.stop_loss.disabled=side==='SELL';
  const take=f.take_profit.value===''?r.take_profit_pct:Number(f.take_profit.value), stop=f.stop_loss.value===''?r.initial_sl_pct:Number(f.stop_loss.value), fee=notional*.001;
- setText('#order-notional',num(notional+(side==='BUY'?fee:-fee))+' USDT');setText('#ticket-tp',notional?signed(notional*take/100):'—');setText('#ticket-sl',notional?signed(notional*stop/100):'—');setText('#ticket-fee',notional?'~'+num(fee):'—');
+ setText('#order-notional',num(notional+(side==='BUY'?fee:-fee))+' USDT');setText('#ticket-tp',take===0?'OFF':notional?signed(notional*take/100):'—');setText('#ticket-sl',stop===0?'OFF':notional?signed(notional*stop/100):'—');setText('#ticket-fee',notional?'~'+num(fee):'—');
  setText('#preview-title',selected+' · '+mode+' · '+side+' · '+f.type.value);setText('#preview-live',price(live));setText('#preview-entry',price(entry||null));setText('#preview-quantity',quantity?qty(quantity):'CHỜ AUTO');setText('#preview-cash',notional?num(notional+fee):'—');setText('#preview-fee',notional?'~'+num(fee):'—');setText('#preview-route',f.type.value==='LOCAL_LIMIT'?'LOCAL':f.type.value);
- setText('#preview-tp',entry?price(entry*(1+take/100)):'—');setText('#preview-tp-money',notional?signed(notional*take/100)+' USDT':take+'%');setText('#preview-sl',entry?price(entry*(1+stop/100)):'—');setText('#preview-sl-money',notional?signed(notional*stop/100)+' USDT':stop+'%');
+ setText('#preview-tp',take===0?'OFF':entry?price(entry*(1+take/100)):'—');setText('#preview-tp-money',take===0?'—':notional?signed(notional*take/100)+' USDT':take+'%');setText('#preview-sl',stop===0?'OFF':entry?price(entry*(1+stop/100)):'—');setText('#preview-sl-money',stop===0?'—':notional?signed(notional*stop/100)+' USDT':stop+'%');
  const own=state.positions.find(p=>p.mode===mode&&p.symbol===selected), protect=own?.metrics?.protect;
  setText('#protect-caption','PROTECT · '+((own?own.protect_enabled:entryProtect)?'ON':'OFF'));
  setText('#preview-protect',protect?protect.stage+' '+protect.policy+' @ '+price(protect.trigger):'ARM '+r.normal_arm_pct+'% · '+r.normal_policy);
  setText('#preview-protect-detail',own?'MFE '+signed(own.metrics?.mfe)+'% · MAE '+signed(own.metrics?.mae)+'%':'Lượt mua mới · DYNAMIC '+r.dynamic_policy+' · lùi '+r.normal_giveback_pct+' điểm %');
  setText('#preview-e',own?.exit?.reason==='E'?'ĐANG CÓ ĐIỀU KIỆN':decision().sell_condition?'ĐẠT ĐIỀU KIỆN':'CHỜ ĐIỀU KIỆN');setText('#preview-e-detail',r.indicator_exit_policy+' · '+r.indicator_exit_sell_pct+'% '+(r.indicator_exit_sell_basis==='ORIGINAL'?'GỐC':'CÒN'));
- setText('#preview-status',mode==='REAL'&&!state.capabilities.trade?'CHỈ ĐỌC':mode==='PAPER'?'MÔ PHỎNG':'SẴN SÀNG');
+ setText('#preview-status',!connected?'MẤT KẾT NỐI':!canTrade()?'CHỈ ĐỌC':mode==='PAPER'?'MÔ PHỎNG':'SẴN SÀNG');
 }
-$('#order-symbol').onchange=e=>selectSymbol(e.target.value);$('#order-form').oninput=e=>{if(e.target.name==='type'&&e.target.value==='MARKET')$('#order-form').elements.price.value='';requestId=uid();updateEstimate();refreshAutoTicket();};
-function changeBook(book){mode=book;selectedRows.clear();selectionAnchor=null;requestId=uid();if(state)render();}
+$('#order-symbol').onchange=e=>selectSymbol(e.target.value);
+$('#order-form').oninput=e=>{
+ if(e.target.name==='symbol')return;
+ if(e.target.name==='type'&&e.target.value==='MARKET')$('#order-form').elements.price.value='';
+ invalidateTicket();updateEstimate();refreshAutoTicket();
+};
+function changeBook(book){
+ if(mode===book)return;
+ mode=book;bookRevision++;selectedRows.clear();selectionAnchor=null;resetTicketPricing();
+ if(state)render();
+}
 for(const prefix of ['mode','book'])for(const book of ['REAL','PAPER'])$('#'+prefix+'-'+book.toLowerCase()).onclick=()=>changeBook(book);
-$('#entry-protect').onclick=()=>{entryProtect=!entryProtect;requestId=uid();render();};$('#entry-e').onclick=()=>{entryE=!entryE;requestId=uid();render();};
-function autoTicketKey(){const f=$('#order-form').elements;return [mode,selected,f.type.value,f.type.value==='MARKET'?'':f.price.value].join(':');}
-function previewTicket(){const f=$('#order-form').elements;return api('/api/preview','POST',{mode,symbol:selected,side:'BUY',type:f.type.value,price:f.price.value});}
+$('#entry-protect').onclick=()=>{entryProtect=!entryProtect;invalidateTicket();if(state)render();};
+$('#entry-e').onclick=()=>{entryE=!entryE;invalidateTicket();if(state)render();};
+function ticketMarket(){
+ const {type,price}=$('#order-form').elements;
+ return {mode,symbol:selected,side:'BUY',type:type.value,price:type.value==='MARKET'?'':price.value};
+}
+function autoTicketKey(ticket=ticketMarket()){return [ticket.mode,ticket.symbol,ticket.type,ticket.price].join(':');}
+function previewTicket(ticket){return api('/api/preview','POST',ticket);}
 async function refreshAutoTicket(force=false){
- if(!state||autoBusy||$('#order-form').elements.quantity.value!=='')return;
- const key=autoTicketKey();if(!force&&autoTicket.key===key&&Date.now()-autoTicket.at<5000)return;
+ if(!connected||!selected||autoBusy||$('#order-form').elements.quantity.value!=='')return;
+ const ticket=ticketMarket(), key=autoTicketKey(ticket);if(!force&&autoTicket.key===key&&Date.now()-autoTicket.at<5000)return;
  autoBusy=true;autoTicket={key,at:Date.now(),quantity:null,reason:''};
- try{const preview=await previewTicket();if(key!==autoTicketKey())return;autoTicket={key,at:Date.now(),quantity:preview.quantity,reason:preview.reason};updateEstimate();$('#auto-quantity').title=preview.reason;}
+ try{const preview=await previewTicket(ticket);if(key!==autoTicketKey())return;autoTicket={key,at:Date.now(),quantity:preview.quantity,reason:preview.reason};updateEstimate();$('#auto-quantity').title=preview.reason;}
  catch(e){if(key===autoTicketKey()){autoTicket={key,at:Date.now(),quantity:null,reason:e.message};$('#auto-quantity').title=e.message;updateEstimate();}}
  finally{autoBusy=false;}
 }
 $('#order-form').onsubmit=async e=>{
- e.preventDefault();const f=e.target.elements,button=$('#submit-order');button.disabled=true;
+ e.preventDefault();
+ if(buying||!canTrade()||!selected)return;
+ const f=e.target.elements, revision=ticketRevision, ticket=ticketMarket();
+ const quantityInput=f.quantity.value;
+ const entryPlan={protect_enabled:entryProtect,e_enabled:entryE};
+ if(f.take_profit.value!=='')entryPlan.take_profit_pct=f.take_profit.value;
+ if(f.stop_loss.value!=='')entryPlan.initial_sl_pct=f.stop_loss.value;
+ buying=true;renderTradeControls();
  try{
-  const quantity=f.quantity.value===''?(await previewTicket()).quantity:f.quantity.value;
-  if(Number(quantity)<=0)throw Error('AUTO chưa có khối lượng hợp lệ. Kiểm tra vốn và giới hạn cặp.');
-  const data={mode,side:'BUY',symbol:selected,type:f.type.value,quantity,price:f.type.value==='MARKET'?'':f.price.value,request_id:requestId,entry_plan:{protect_enabled:entryProtect,e_enabled:entryE}};
-  if(f.take_profit.value!=='')data.entry_plan.take_profit_pct=f.take_profit.value;
-  if(f.stop_loss.value!=='')data.entry_plan.initial_sl_pct=f.stop_loss.value;
-  if(mode==='REAL'&&!await askConfirm('GỬI LỆNH MUA THẬT '+quantity+' '+selected+' · '+f.type.value+'?'))return;
-  const result=await api('/api/orders','POST',data);toast('Đã tiếp nhận lệnh '+result.id.slice(0,8));requestId=uid();autoTicket.at=0;await poll();
- }catch(error){toast(error.message,true);}finally{button.disabled=mode==='REAL'&&!state?.capabilities.trade;}
+  let data=buyRetry;
+  if(!data){
+   const quantity=quantityInput===''?(await previewTicket(ticket)).quantity:quantityInput;
+   if(revision!==ticketRevision)throw Error('Phiếu lệnh đã thay đổi. Kiểm tra lại trước khi gửi.');
+   if(!Number.isFinite(Number(quantity))||Number(quantity)<=0)throw Error('Khối lượng chưa hợp lệ. Kiểm tra vốn và giới hạn cặp.');
+   data={...ticket,quantity,request_id:uid(),entry_plan:entryPlan};
+  }
+  const route=data.type==='LOCAL_LIMIT'?'LIMIT KÍCH HOẠT':data.type;
+  if(data.mode==='REAL'&&!await askConfirm('GỬI LỆNH MUA THẬT · REAL\n'+data.symbol+' · KL '+data.quantity+' · '+route+(data.price?' @ '+data.price+' USDT':'')))return;
+  if(revision!==ticketRevision||!canTrade(data.mode))throw Error('Phiếu lệnh hoặc quyền giao dịch đã thay đổi.');
+  buyRetry=data;
+  const result=await api('/api/orders','POST',data);
+  toast('Đã tiếp nhận lệnh '+result.id.slice(0,8)+' · '+result.status);
+  if(revision===ticketRevision){invalidateTicket();autoTicket.at=0;}
+  await poll();
+ }catch(error){
+  if(error.status>=400&&error.status<500&&revision===ticketRevision)buyRetry=null;
+  toast(buyRetry?'Chưa xác nhận yêu cầu. Gửi lại cùng phiếu để kiểm tra. '+error.message:error.message,true);
+ }finally{buying=false;renderTradeControls();}
 };
 $('#auto-quantity').onclick=async()=>{autoTicket.at=0;await refreshAutoTicket(true);if(autoTicket.reason)toast(autoTicket.reason,!Number(autoTicket.quantity));};
 $('#refresh').onclick=async()=>{try{await api('/api/refresh','POST',{});toast('Đang cập nhật dữ liệu.');}catch(e){toast(e.message,true);}};
-$('#bot-toggle').onclick=async()=>{if(!state)return;const on=!state.bot[mode];if(on&&mode==='REAL'&&!await askConfirm('Bật BOT REAL: cho phép mua và bán tự động theo RULE trên Binance?'))return;try{await api('/api/bot','POST',{mode,enabled:on});toast('BOT '+mode+' '+(on?'ON':'OFF'));await poll();}catch(e){toast(e.message,true);}};
+$('#bot-toggle').onclick=async()=>{
+ if(!connected)return;
+ const book=mode, on=!state.bot[book];
+ try{
+  if(on&&(!canTrade(book)||(book==='REAL'&&!await askConfirm('Bật BOT REAL để mua và bán tự động theo RULE trên Binance?'))))return;
+  if(mode!==book||(on&&!canTrade(book)))return;
+  await api('/api/bot','POST',{mode:book,enabled:on});toast('BOT '+book+' '+(on?'ON':'OFF'));await poll();
+ }catch(e){toast(e.message,true);}
+};
 for(const kind of ['loss','whipsaw'])$('#unlock-'+kind).onclick=async()=>{if(!await askConfirm(`Mở khóa ${kind==='loss'?'chuỗi lỗ':'WHIPSAW'} cho ${selected} / ${mode}?`))return;try{await api('/api/unlock','POST',{mode,symbol:selected,kind});toast('Đã mở đúng khóa được chọn.');poll();}catch(e){toast(e.message,true);}};
 $('#ema-bypass').onclick=async()=>{try{await api('/api/ema-override','POST',{mode,symbol:selected,enabled:!decision().override});toast('Đã đổi bỏ cắt tạm thời; các điều kiện BUY khác vẫn áp dụng.');poll();}catch(e){toast(e.message,true);}};
 $('#logout').onclick=async()=>{await api('/logout','POST',{});location.href='/login';};
@@ -204,7 +301,11 @@ function bindPriority(form,s){
   form.querySelector('[data-priority-rows]').innerHTML='<div class="table-scroll">'+table(['Cặp','Chế độ','Hạn mức USDT','Sử dụng %','MAX lượt'],names.map(n=>{const v=previous[n]||s.priority[n]||{};return `<tr data-priority="${esc(n)}"><td>${esc(n)}</td><td><select name="p.mode.${esc(n)}"><option value="">THƯỜNG</option><option value="AUTO" ${v.mode==='AUTO'?'selected':''}>AUTO</option><option value="ALERT" ${v.mode==='ALERT'?'selected':''}>ALERT</option></select></td><td><input name="p.cap.${esc(n)}" type="number" min="0" step="any" value="${esc(v.cap||0)}"></td><td><input name="p.use.${esc(n)}" type="number" min="0" max="100" value="${esc(v.use_pct??100)}"></td><td><input name="p.max.${esc(n)}" type="number" min="1" max="20" value="${esc(v.max_orders??1)}"></td></tr>`;}))+'</div>';
  };form.querySelector('[data-priority-rebuild]').onclick=render;render();
 }
-function collectPriority(form){const priority={};form.querySelectorAll('[data-priority]').forEach(row=>{const n=row.dataset.priority,f=form.elements,mode=f['p.mode.'+n].value;if(mode)priority[n]={mode,cap:f['p.cap.'+n].value,use_pct:Number(f['p.use.'+n].value),max_orders:Number(f['p.max.'+n].value)};});return {watchlist:form.elements.watchlist.value,priority};}
+function collectPriority(form){
+ form.querySelector('[data-priority-rebuild]').onclick();
+ const priority={};form.querySelectorAll('[data-priority]').forEach(row=>{const n=row.dataset.priority,f=form.elements,mode=f['p.mode.'+n].value;if(mode)priority[n]={mode,cap:f['p.cap.'+n].value,use_pct:Number(f['p.use.'+n].value),max_orders:Number(f['p.max.'+n].value)};});
+ return {watchlist:form.elements.watchlist.value,priority};
+}
 function renderRules(preset){
  const s=structuredClone(state.settings);if(preset)s.rules=preset;const r=s.rules;
  const context=Object.keys(r).filter(k=>!k.startsWith('buy_')&&!k.startsWith('sell_')&&!k.startsWith('indicator_')&&!k.startsWith('normal_')&&!k.startsWith('dynamic_')&&!k.startsWith('take_profit')&&!k.includes('_sl_pct')&&!k.startsWith('loss_')&&!k.startsWith('whipsaw_')&&!['exposure','rsi_period','max_positions','no_compound_enabled'].includes(k));
@@ -245,6 +346,28 @@ function renderBacktest(){const now=new Date(),end=new Date(now-86400000).toISOS
 function renderJobs(){const el=$('#backtest-jobs');if(!el)return;el.innerHTML=state.jobs.length?state.jobs.map(j=>`<article class="job-card"><h3>${esc(j.symbols.join(', '))} <span class="badge ${j.status==='COMPLETE'?'green':j.status==='FAILED'?'red':'neutral'}">${esc(j.status)}</span></h3><p>${esc(j.start)} → ${esc(j.end)} · ${esc(j.simulation)}</p><progress max="100" value="${Number(j.progress)||0}"></progress><p>${esc(j.message)}</p>${j.result?`<p>PNL ${signed(j.result.pnl)} USDT · ${j.result.fills} lần khớp · NAV ${num(j.result.ending_nav)} USDT</p>${j.result.files.map(n=>`<a href="/api/backtests/${encodeURIComponent(j.id)}/files/${encodeURIComponent(n)}">↓ ${esc(n)}</a>`).join('')}`:''}${['RUNNING','QUEUED'].includes(j.status)?`<button data-cancel-job="${j.id}">Hủy lượt chạy</button>`:''}</article>`).join(''):'<p class="small-muted">Chưa có lượt backtest.</p>';}
 function positionModal(id){const p=state.positions.find(x=>x.id===id);if(!p)return;modalName='position';const keys=['initial_sl_pct','normal_policy','normal_arm_pct','normal_giveback_pct','normal_sell_pct','normal_sell_basis','normal_repeat_enabled','normal_repeat_below_arm_enabled','dynamic_policy','dynamic_sell_pct','dynamic_sell_basis','dynamic_repeat_enabled','indicator_exit_policy','indicator_exit_sell_pct','indicator_exit_sell_basis','indicator_exit_repeat_enabled','take_profit_pct','take_profit_sell_pct'];showModal(p.symbol+' · vị thế '+p.id.slice(0,8),`<p class="modal-intro">${p.mode} · đang giữ ${qty(p.quantity)} · giá vốn ${price(p.entry)} · MFE ${signed(p.metrics?.mfe)}% / MAE ${signed(p.metrics?.mae)}%</p><form id="position-form"><div class="settings-grid">${['managed','bot_trade','auto_sell','sl_enabled','tp_enabled','protect_enabled','e_enabled'].map(k=>field(k,p[k]??true,{managed:'Nhận quản lý vị thế',bot_trade:'Cho phép BOT ở vị thế',auto_sell:'Cho phép tự bán',sl_enabled:'SL',tp_enabled:'TP',protect_enabled:'ARM / DYNAMIC',e_enabled:'E chỉ báo'}[k])).join('')}${field('sl_price',p.sl_price||'0','Giá SL riêng (0 = RULE)')}${field('tp_price',p.tp_price||'0','Giá TP riêng (0 = RULE)')}</div><h3 class="group-title">Cấu hình thoát riêng</h3><label class="check-field"><input type="checkbox" name="custom" ${Object.keys(p.overrides||{}).length?'checked':''}>Dùng cấu hình riêng; bỏ chọn để về RULE</label><div class="settings-grid">${keys.map(k=>field('r.'+k,p.overrides?.[k]??state.settings.rules[k],labels[k],choices[k])).join('')}</div><div class="modal-actions"><button type="button" id="position-remeasure">Đo lại MAE / MFE</button><button class="primary">LƯU VỊ THẾ</button></div></form>`);$('#position-form').onsubmit=async e=>{e.preventDefault();try{const f=e.target.elements,d={};for(const k of ['managed','bot_trade','auto_sell','sl_enabled','tp_enabled','protect_enabled','e_enabled'])d[k]=f[k].checked;d.sl_price=f.sl_price.value;d.tp_price=f.tp_price.value;d.overrides={};if(f.custom.checked)for(const k of keys){const v=state.settings.rules[k],x=f['r.'+k];d.overrides[k]=typeof v==='boolean'?x.checked:typeof v==='number'?Number(x.value):x.value;}await api('/api/positions/'+id,'PATCH',d);toast('Đã lưu vị thế.');closeModal();poll();}catch(e){toast(e.message,true);}};$('#position-remeasure').onclick=async()=>{const days=await askInput('Số ngày cần đo lại (1–30), tính từ sau lúc mở vị thế. Sau khi đo tự bán tạm OFF.','3');if(days===null)return;try{await api('/api/positions/'+id+'/remeasure','POST',{days:Number(days)});toast('Đang đo lại MAE/MFE ở nền.');}catch(e){toast(e.message,true);}};}
 function adoptModal(asset){modalName='adopt';const b=state.holdings.find(x=>x.asset===asset);showModal('Theo dõi vị thế '+asset,`<p class="modal-intro">Số dư Spot không cung cấp giá vốn. Nhập giá vốn đã xác minh, hoặc để 0 để chỉ theo dõi kỹ thuật. Vị thế mới chưa bật tự quản lý.</p><form id="adopt-form"><div class="settings-grid">${field('quantity',b.free,'Khối lượng cần phân bổ')}${field('entry','0','Giá vốn USDT')}</div><div class="modal-actions"><button class="primary">THÊM VỊ THẾ THEO DÕI</button></div></form>`);$('#adopt-form').onsubmit=async e=>{e.preventDefault();try{await api('/api/positions/adopt','POST',{symbol:asset+'USDT',...Object.fromEntries(new FormData(e.target))});toast('Đã thêm vị thế theo dõi.');closeModal();poll();}catch(e){toast(e.message,true);}};}
+const componentNames={coordinator:'Điều phối',market:'Thị trường',account:'Tài khoản',reconciliation:'Đối soát',telegram:'Telegram',worker:'Backtest'};
+function componentStatus(component){
+ const status=String(component.status||'').toUpperCase();
+ return ({READY:'SẴN SÀNG',OK:'OK',RUNNING:'ĐANG CHẠY',CURRENT:'DỮ LIỆU MỚI',CONNECTED:'ĐÃ KẾT NỐI',STALE:'DỮ LIỆU CŨ',
+  ERROR:'LỖI',FAILED:'LỖI',DEGRADED:'SUY GIẢM',WAITING:'ĐANG CHỜ',STARTING:'KHỞI ĐỘNG',NOT_CONFIGURED:'CHƯA CẤU HÌNH',
+  DISABLED:'ĐÃ TẮT',OFF:'ĐÃ TẮT',IDLE:'RẢNH',NOT_APPLICABLE:'KHÔNG ÁP DỤNG',DEMO:'DEMO',CHECKING:'ĐANG KIỂM TRA',
+  QUEUED:'ĐÃ XẾP HÀNG',COMPLETE:'HOÀN TẤT',CANCELED:'ĐÃ HỦY'})[status]||status||'—';
+}
+function renderHealth(){
+ const content=$('#health-details');
+ if(!content)return;
+ const rows=Object.entries(state.components||{}).map(([key,value])=>{
+  const progress=key==='market'&&value.total_symbols?' · '+value.fresh_symbols+'/'+value.total_symbols+' cặp mới':'';
+  return `<tr><td>${esc(componentNames[key]||key)}</td><td>${esc(componentStatus(value)+progress)}</td><td>${esc(date(value.last_success_at))}</td></tr>`;
+ });
+ const details={errors:state.errors,streams:state.streams,capabilities:state.capabilities,account_at:date(state.account_at)};
+ const expanded=content.querySelector('details')?.open;
+ content.innerHTML=`<p class="modal-intro">${esc($('#health-title').textContent)} · ${esc($('#health-time').textContent)}</p>
+  <p class="modal-intro">Build ${esc(state.build||state.version||'—')}</p>
+  <div class="table-scroll">${rows.length?table(['Thành phần','Trạng thái','Thành công gần nhất (UTC+7)'],rows):''}</div>
+  <details ${expanded?'open':''}><summary>Chi tiết kết nối và quyền</summary><pre class="history-detail">${esc(JSON.stringify(details,null,2))}</pre></details>`;
+}
 function renderUtility(name){
  if(name==='portfolio'){
   const ps=state.positions.filter(p=>p.mode===mode);
@@ -258,9 +381,9 @@ function renderUtility(name){
   '<tr><td class="warn">VÀNG · LỆNH CHỜ</td><td>Chưa khớp hết; có thể chọn và yêu cầu hủy phần còn lại.</td></tr>',
   '<tr><td>XÁM · THAM KHẢO</td><td>Cặp theo dõi chưa có vị thế hoặc lệnh hoạt động.</td></tr>',
   '<tr><td>XANH DƯƠNG · NGOÀI APP</td><td>Lệnh đọc từ Binance, chưa liên kết vị thế. Chỉ xem trong app.</td></tr>',
-  '<tr><td>CTRL / SHIFT + CLICK</td><td>Chọn nhiều dòng. Ctrl+A chọn toàn bộ vị thế. Escape bỏ chọn. Nhấp đúp vị thế để mở thiết lập.</td></tr>'
+  '<tr><td>CHỌN DÒNG</td><td>Dùng ô chọn hoặc Ctrl/Shift + click. Ctrl+A chọn toàn bộ vị thế, Escape bỏ chọn. Nhấp đúp vị thế để mở thiết lập.</td></tr>'
  ]));
- if(name==='health')showModal('Rice Reborn · HEALTH',`<p class="modal-intro">${esc($('#health-title').textContent)} · ${esc($('#health-time').textContent)}</p><pre class="history-detail">${esc(JSON.stringify({errors:state.errors,streams:state.streams,capabilities:state.capabilities,account_at:date(state.account_at)},null,2))}</pre>`);
+ if(name==='health'){showModal('Rice Reborn · HEALTH','<div id="health-details"></div>');renderHealth();}
  if(name==='order-help')showModal('Rice Reborn · PHIẾU LỆNH',`<div class="rule-summary">MARKET: gửi theo giá thị trường. LIMIT: đặt giới hạn trên sàn. LIMIT kích hoạt: chờ tại backend rồi gửi LIMIT khi giá chạm.<br><br>KL AUTO tính từ ngân sách và giới hạn Binance. TP/SL để trống theo RULE; nhập 0 để tắt nhánh tương ứng cho lượt mua mới. PROTECT/E ở cột trái áp dụng cho lượt mua tay mới. Các vị thế đang giữ chỉnh ở Override.<br><br>REAL cần API Spot Trade và xác nhận gửi. API Read chỉ theo dõi và thông báo. Phí trong preview là ước tính 0,1%; phí thực nhận được ghi theo khớp.</div>`);
 }
 function selectInfoTab(name){infoTab=name;$('#preview-content').hidden=name!=='preview';$('#system-log').hidden=name==='preview';$$('[data-info]').forEach(b=>b.classList.toggle('active',b.dataset.info===name));$$('[data-preview]').forEach(b=>b.disabled=name!=='preview');if(name!=='preview')loadSystemLog();}
@@ -273,28 +396,131 @@ async function loadSystemLog(){
 }
 $('#system-collapse').onclick=()=>{const collapsed=$('.right-column').classList.toggle('info-collapsed');setText('#system-collapse',collapsed?'⌃':'⌄');};
 $('#running-table').addEventListener('click',e=>{
- if(e.target.closest('button'))return;const row=e.target.closest('tr[data-row]');if(!row)return;
+ if(e.target.closest('button,input'))return;const row=e.target.closest('tr[data-row]');if(!row)return;
  const id=row.dataset.row, ids=$$('#running-table tr[data-row]').map(x=>x.dataset.row);
  if(e.shiftKey&&selectionAnchor&&ids.includes(selectionAnchor)){if(!e.ctrlKey&&!e.metaKey)selectedRows.clear();const a=ids.indexOf(selectionAnchor),b=ids.indexOf(id);ids.slice(Math.min(a,b),Math.max(a,b)+1).forEach(x=>selectedRows.add(x));}
  else if(e.ctrlKey||e.metaKey){if(selectedRows.has(id))selectedRows.delete(id);else selectedRows.add(id);selectionAnchor=id;}
  else{selectedRows.clear();selectedRows.add(id);selectionAnchor=id;}
  syncSelection();
 });
-$('#running-table').addEventListener('dblclick',e=>{const row=e.target.closest('tr[data-row]');if(row?.dataset.row.startsWith('p:'))positionModal(row.dataset.row.slice(2));});
+$('#running-table').addEventListener('change',e=>{
+ if(!e.target.matches('[data-row-select]'))return;
+ const id=e.target.closest('tr[data-row]').dataset.row;
+ if(e.target.checked)selectedRows.add(id);else selectedRows.delete(id);
+ selectionAnchor=id;syncSelection();
+});
+$('#running-table').addEventListener('dblclick',e=>{if(e.target.closest('button,input'))return;const row=e.target.closest('tr[data-row]');if(row?.dataset.row.startsWith('p:'))positionModal(row.dataset.row.slice(2));});
 $('#running-table').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='a'){e.preventDefault();selectedRows.clear();state.positions.filter(p=>p.mode===mode).forEach(p=>selectedRows.add('p:'+p.id));syncSelection();}if(e.key==='Escape'){selectedRows.clear();syncSelection();}});
+async function cancelOrders(orders){
+ if(!orders.length)return;
+ const book=mode;
+ if(!canCancel(book)||!await askConfirm('Hủy phần chưa khớp của '+orders.length+' lệnh '+book+' đã chọn?'))return;
+ if(mode!==book||!canCancel(book))throw Error('Sổ hoặc quyền hủy lệnh đã thay đổi.');
+ const statuses=[];
+ try{
+  for(const order of orders){
+   const result=await api('/api/orders/'+order.id+'/cancel','POST',{});
+   statuses.push(order.symbol+' · '+result.status);
+  }
+  toast(statuses.join('\n'));
+ }catch(error){toast([...statuses,error.message].join('\n'),true);}
+ finally{await poll();}
+}
 $('#cancel-selected').onclick=async()=>{
- const orders=state.orders.filter(o=>o.mode===mode&&selectedRows.has('o:'+o.id)&&activeOrder(o)&&o.source!=='EXTERNAL');
- if(!orders.length||!await askConfirm('Hủy phần chưa khớp của '+orders.length+' lệnh '+mode+' đã chọn?'))return;
- try{for(const order of orders)await api('/api/orders/'+order.id+'/cancel','POST',{});toast('Đã tiếp nhận yêu cầu hủy.');poll();}catch(e){toast(e.message,true);poll();}
+ if(!canCancel())return;
+ const orders=state.orders.filter(o=>o.mode===mode&&selectedRows.has('o:'+o.id)&&actionableOrder(o));
+ try{await cancelOrders(orders);}catch(e){toast(e.message,true);}
 };
+function replaceOrder(order){
+ if(!order||order.mode!==mode||!canTrade()||!actionableOrder(order)||order.type!=='LIMIT'||Number(order.remaining)<=0)return;
+ modalName='replace';
+ showModal('Rice Reborn · SỬA LỆNH',`<p class="modal-intro">${esc(order.mode)} · ${esc(order.side)} ${esc(order.symbol)} · ${order.local_trigger?'LIMIT KÍCH HOẠT':'LIMIT'}</p>
+  <p class="modal-intro">Giá hiện tại ${esc(order.price)} USDT · còn ${esc(order.remaining)} · đã khớp ${esc(order.filled)}. Sửa lệnh sẽ hủy lệnh cũ trước khi đặt lệnh thay.</p>
+  <form id="replace-review"><div class="settings-grid"><label>Khối lượng lệnh thay<input name="quantity" type="number" min="0" max="${esc(order.remaining)}" step="any" value="${esc(order.remaining)}" required></label>
+  <label>Giá LIMIT mới (USDT)<input name="price" type="number" min="0" step="any" value="${esc(order.price)}" required></label></div>
+  <p id="replace-status" class="form-hint" role="status"></p><div class="modal-actions"><button type="submit" class="primary">XÁC NHẬN SỬA ${esc(order.mode)}</button></div></form>`);
+ let request=null, pending=false;
+ $('#replace-review').onsubmit=async e=>{
+  e.preventDefault();
+  if(pending)return;
+  const form=e.target, inputs=form.elements, button=form.querySelector('button');
+  try{
+   if(order.mode!==mode||!canTrade(order.mode))throw Error('Sổ hoặc quyền giao dịch đã thay đổi.');
+   if(!request){
+    const current=state.orders.find(o=>o.id===order.id);
+    if(!current||!actionableOrder(current)||current.filled!==order.filled||current.remaining!==order.remaining)
+     throw Error('Lệnh cũ đã đổi trạng thái hoặc phần khớp. Mở lại phiếu sửa từ bảng lệnh.');
+    if(Number(inputs.quantity.value)<=0||Number(inputs.price.value)<=0)throw Error('Khối lượng và giá mới phải lớn hơn 0.');
+    request={quantity:inputs.quantity.value,price:inputs.price.value,expected_filled:order.filled,request_id:uid()};
+   }
+   pending=true;button.disabled=true;inputs.quantity.readOnly=true;inputs.price.readOnly=true;
+   setText('#replace-status','Đang xử lý lệnh cũ…');
+   const result=await api('/api/orders/'+order.id+'/replace','POST',request);
+   toast('Đã tiếp nhận lệnh thay '+result.id.slice(0,8)+' · '+result.status);
+   if(modalName==='replace')closeModal();
+  }catch(error){
+   setText('#replace-status',error.message+(request&&(!error.status||error.status>=500||error.status===409)?' Có thể gửi lại đúng yêu cầu này sau khi đối soát.':''));
+   if(error.status===400){request=null;inputs.quantity.readOnly=false;inputs.price.readOnly=false;}
+  }finally{pending=false;button.disabled=false;await poll();}
+ };
+}
 $('#sell-selected').onclick=async()=>{
- const positions=state.positions.filter(p=>p.mode===mode&&selectedRows.has('p:'+p.id));if(!positions.length)return;
- try{const previews=[];for(const p of positions){const preview=await api('/api/preview','POST',{mode,symbol:p.symbol,side:'SELL',trade_id:p.id});previews.push({p,quantity:preview.quantity,request_id:uid()});}
-  const book=mode, done=new Set();modalName='sell-review';
-  showModal('Rice Reborn · BÁN ĐÃ CHỌN',`<p class="modal-intro">Kiểm tra số lượng trước khi gửi lệnh MARKET · ${book}. Phần đã dành cho SELL khác và dust đã được loại khỏi khối lượng.</p><form id="sell-review"><div class="table-scroll">${table(['Chọn','Cặp / vị thế','Khối lượng bán'],previews.map(({p,quantity})=>`<tr><td><input type="checkbox" name="use.${p.id}" checked aria-label="Chọn ${esc(p.symbol)}"></td><td>${esc(p.symbol)} · ${esc(p.id.slice(0,8))}</td><td><input type="number" min="0" max="${esc(quantity)}" step="any" name="qty.${p.id}" value="${esc(quantity)}" aria-label="Khối lượng bán ${esc(p.symbol)}"></td></tr>`))}</div><div class="modal-actions"><button type="submit" class="danger">XÁC NHẬN BÁN ${book}</button></div></form>`);
-  $('#sell-review').onsubmit=async e=>{e.preventDefault();const f=e.target.elements,chosen=previews.filter(({p})=>f['use.'+p.id].checked&&!done.has(p.id)&&Number(f['qty.'+p.id].value)>0);if(!chosen.length){toast('Chọn ít nhất một lượng bán hợp lệ.');return;}if(book==='REAL'&&!await askConfirm('GỬI LỆNH BÁN THẬT MARKET:\n'+chosen.map(({p})=>p.symbol+' · '+f['qty.'+p.id].value).join('\n')))return;const button=e.target.querySelector('[type=submit]');button.disabled=true;try{for(const {p,request_id}of chosen){await api('/api/orders','POST',{mode:book,symbol:p.symbol,side:'SELL',type:'MARKET',quantity:f['qty.'+p.id].value,trade_id:p.id,request_id});done.add(p.id);}toast('Đã tiếp nhận '+done.size+' lệnh bán '+book+'.');closeModal();poll();}catch(error){toast('Đã nhận '+done.size+' lệnh. '+error.message,true);poll();}finally{button.disabled=false;}};
+ if(preparingSell||!canTrade())return;
+ const book=mode, revision=bookRevision;
+ const positions=state.positions.filter(p=>p.mode===book&&selectedRows.has('p:'+p.id));
+ if(!positions.length)return;
+ preparingSell=true;syncSelection();
+ try{
+  const previews=[];
+  for(const p of positions){
+   if(revision!==bookRevision||!canTrade(book))throw Error('Sổ hoặc quyền giao dịch đã thay đổi. Chọn lại vị thế.');
+   const preview=await api('/api/preview','POST',{mode:book,symbol:p.symbol,side:'SELL',trade_id:p.id});
+   previews.push({p,quantity:preview.quantity});
+  }
+  if(revision!==bookRevision||!canTrade(book)||!positions.every(p=>selectedRows.has('p:'+p.id)))
+   throw Error('Sổ, quyền giao dịch hoặc vị thế đã thay đổi. Chọn lại vị thế.');
+  showSellReview(book,revision,previews);
  }catch(e){toast(e.message,true);}
+ finally{preparingSell=false;syncSelection();}
 };
+function showSellReview(book,revision,previews){
+ modalName='sell-review';
+ const sent=new Map(), done=new Set();
+ let pending=false;
+ showModal('Rice Reborn · BÁN ĐÃ CHỌN',`<p class="modal-intro">Kiểm tra số lượng trước khi gửi lệnh MARKET · ${book}. Phần đã dành cho SELL khác và dust đã được loại khỏi khối lượng.</p>
+  <form id="sell-review"><div class="table-scroll">${table(['Chọn','Cặp / vị thế','Khối lượng bán'],previews.map(({p,quantity})=>`<tr><td><input type="checkbox" name="use.${esc(p.id)}" checked aria-label="Chọn ${esc(p.symbol)}"></td><td>${esc(p.symbol)} · ${esc(p.id.slice(0,8))}</td><td><input type="number" min="0" max="${esc(quantity)}" step="any" name="qty.${esc(p.id)}" value="${esc(quantity)}" aria-label="Khối lượng bán ${esc(p.symbol)}"></td></tr>`))}</div>
+  <div class="modal-actions"><button type="submit" class="danger">XÁC NHẬN BÁN ${book}</button></div></form>`);
+ $('#sell-review').onsubmit=async e=>{
+  e.preventDefault();
+  if(pending)return;
+  const f=e.target.elements, button=e.target.querySelector('button');
+  const chosen=previews.filter(({p})=>f['use.'+p.id].checked&&!done.has(p.id)&&Number(f['qty.'+p.id].value)>0)
+   .map(({p})=>sent.get(p.id)||{mode:book,symbol:p.symbol,side:'SELL',type:'MARKET',quantity:f['qty.'+p.id].value,trade_id:p.id,request_id:uid()});
+  if(!chosen.length){toast('Chọn ít nhất một lượng bán hợp lệ.');return;}
+  pending=true;button.disabled=true;
+  let current=null;
+  try{
+   if(book==='REAL'&&!await askConfirm('GỬI LỆNH BÁN THẬT MARKET · REAL\n'+chosen.map(o=>o.symbol+' · KL '+o.quantity).join('\n')))return;
+   for(const order of chosen){
+    if(revision!==bookRevision||!canTrade(book))throw Error('Sổ hoặc quyền giao dịch đã thay đổi.');
+    current=order;
+    sent.set(order.trade_id,order);
+    f['qty.'+order.trade_id].readOnly=true;
+    await api('/api/orders','POST',order);
+    done.add(order.trade_id);
+    f['use.'+order.trade_id].disabled=true;
+    current=null;
+   }
+   toast('Đã tiếp nhận '+done.size+' lệnh bán '+book+'.');
+   if(modalName==='sell-review')closeModal();
+  }catch(error){
+   if(current&&error.status>=400&&error.status<500){
+    sent.delete(current.trade_id);f['qty.'+current.trade_id].readOnly=false;
+   }
+   toast('Đã xác nhận '+done.size+' lệnh. '+error.message,true);
+  }finally{pending=false;button.disabled=false;await poll();}
+ };
+}
 document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;try{
  if(b.dataset.tabGroup){const group=b.dataset.tabGroup,name=b.dataset.tab;$$('[data-tab-group]').filter(x=>x.dataset.tabGroup===group).forEach(x=>{x.classList.toggle('active',x.dataset.tab===name);x.setAttribute('aria-selected',String(x.dataset.tab===name));});$$('[data-pane-group]').filter(x=>x.dataset.paneGroup===group).forEach(x=>x.hidden=x.dataset.pane!==name);}
  if(b.dataset.preview){previewTab=b.dataset.preview;$('#preview-content').dataset.view=previewTab;$$('[data-preview]').forEach(x=>x.classList.toggle('active',x.dataset.preview===previewTab));}
@@ -302,9 +528,9 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
  if(b.dataset.modal)await openModal(b.dataset.modal);
  if(b.dataset.select)selectSymbol(b.dataset.select);
  if(b.dataset.position)positionModal(b.dataset.position);
- if(b.dataset.sell){selectedRows.clear();selectedRows.add('p:'+b.dataset.sell);syncSelection();await $('#sell-selected').onclick();}
- if(b.dataset.cancel&&await askConfirm('Hủy đúng lệnh này?')){await api('/api/orders/'+b.dataset.cancel+'/cancel','POST',{});toast('Đã tiếp nhận hủy; kiểm tra trạng thái đối soát.');poll();}
- if(b.dataset.replace){const o=state.orders.find(x=>x.id===b.dataset.replace);const quantity=await askInput('Khối lượng lệnh thay (phần còn lại)',o.remaining);if(quantity===null)return;const value=await askInput('Giá LIMIT mới',o.price);if(value===null)return;if(!await askConfirm('Xác nhận hủy lệnh cũ rồi tạo lệnh thay?'))return;await api('/api/orders/'+o.id+'/replace','POST',{quantity,price:value,request_id:uid()});toast('Đã tiếp nhận sửa lệnh.');poll();}
+ if(b.dataset.sell&&canTrade()&&!preparingSell){selectedRows.clear();selectedRows.add('p:'+b.dataset.sell);syncSelection();await $('#sell-selected').onclick();}
+ if(b.dataset.cancel&&canCancel()){const order=state.orders.find(o=>o.id===b.dataset.cancel);if(order&&actionableOrder(order))await cancelOrders([order]);}
+ if(b.dataset.replace&&state)replaceOrder(state.orders.find(o=>o.id===b.dataset.replace));
  if(b.dataset.adopt)adoptModal(b.dataset.adopt);
  if(b.dataset.cancelJob){await api('/api/backtests/'+b.dataset.cancelJob+'/cancel','POST',{});toast('Đã yêu cầu hủy backtest.');}
 }catch(err){toast(err.message,true);}});

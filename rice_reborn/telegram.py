@@ -4,7 +4,7 @@ import requests
 
 class Telegram:
     def __init__(self,store,environment):
-        self.store=store; self.env=environment; self.settings={}; self.error=''; self.lock=threading.Lock()
+        self.store=store; self.env=environment; self.settings={}; self.error=''; self.last_sent_at=0; self.lock=threading.Lock()
     @property
     def configured(self): return not self.env.demo and bool(self.env.get('TELEGRAM_BOT_TOKEN') and self.env.get('TELEGRAM_CHAT_ID'))
     def configure(self,settings):
@@ -37,8 +37,14 @@ class Telegram:
             response=requests.post('https://api.telegram.org/bot'+self.env.get('TELEGRAM_BOT_TOKEN')+'/sendMessage',
                 json={'chat_id':self.env.get('TELEGRAM_CHAT_ID'),'text':text[:3900],'disable_web_page_preview':True},timeout=(4,12))
             data=response.json()
-        except (requests.RequestException,ValueError): raise RuntimeError('Telegram: lỗi mạng/JSON.') from None
-        if not response.ok or not data.get('ok'): raise RuntimeError('Telegram từ chối tin; kiểm tra token/chat/quyền bot.')
+        except (requests.RequestException,ValueError):
+            self.error='Telegram: lỗi mạng/JSON.'
+            raise RuntimeError(self.error) from None
+        if not response.ok or not isinstance(data,dict) or not data.get('ok'):
+            self.error='Telegram từ chối tin; kiểm tra token/chat/quyền bot.'
+            raise RuntimeError(self.error)
+        self.last_sent_at=time.time()
+        self.error=''
         return data.get('result',{}).get('message_id')
     def flush(self):
         if not self.settings.get('telegram_enabled') or not self.configured or not self.lock.acquire(False): return
@@ -65,7 +71,6 @@ class Telegram:
                     for n in deliver:
                         n.update(status='SENT',message_id=message_id,sent_at=now); self.store.put('outbox',n['id'],n)
                         self.store.put('telegram',n['group']+':'+n.get('mode','')+':'+n['symbol']+':'+n.get('category',''),now)
-                self.error=''
             except RuntimeError as exc:
                 self.error=str(exc)
                 for n in deliver:

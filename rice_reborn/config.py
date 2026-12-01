@@ -83,11 +83,13 @@ def validate_settings(values):
     return out
 
 class Environment:
-    def __init__(self,home=None,demo=False):
+    def __init__(self,home=None,demo=False,*,create_data=True):
         self.demo=demo; self.home=Path(home or os.getenv('RICE_HOME',Path.cwd())).resolve()
         self.env_file=Path(os.getenv('RICE_ENV_FILE',self.home/'.env')).resolve()
         self.values={} if demo else {**dotenv_values(self.env_file),**{k:v for k,v in os.environ.items() if k.startswith(('BINANCE_','TELEGRAM_','RICE_'))}}
-        self.data=self.home/'data'/('demo' if demo else 'v1'); self.data.mkdir(parents=True,exist_ok=True)
+        self.data=self.home/'data'/('demo' if demo else 'v1')
+        if create_data:
+            self.data.mkdir(parents=True,exist_ok=True)
         self.host=self.get('RICE_HOST','127.0.0.1'); self.port=int(self.get('RICE_PORT','8080'))
     def get(self,key,default=''): return self.values.get(key) or default
     def save_secrets(self,updates):

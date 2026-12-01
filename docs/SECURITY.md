@@ -13,7 +13,7 @@ HTTP trực tiếp vẫn truyền mật khẩu, cookie và credentials nhập v�
 | Firewall cổng UI/SSH của VPS | IP public nhà người vận hành |
 | Trusted IP của Binance API key | IP outbound VPS dùng gọi Binance |
 
-Binance dùng HTTPS riêng ở chiều outbound. Whitelist UI không tự giới hạn việc dùng key bị đánh cắp; trusted IP ở Binance là cấu hình độc lập.
+Binance REST, WebSocket tài khoản và Telegram dùng outbound TCP 443. Luồng giá Binance hiện dùng outbound TCP 9443. Whitelist UI và trusted IP ở Binance là hai cấu hình độc lập.
 
 ## Ba mode trong launcher
 
@@ -43,16 +43,16 @@ RICE_ALLOWED_IPS là lớp phụ ở app, hỗ trợ IP/CIDR. App không tin X-F
 
 - CLI tạo mật khẩu bằng hash scrypt/Werkzeug; giới hạn thử đăng nhập, session 8 giờ. Đổi mật khẩu qua launcher yêu cầu dừng backend; session cũ bị thu hồi khi chạy lại.
 - Cookie HttpOnly, SameSite=Strict; Secure ở mode HTTPS. CSRF cho mọi thao tác thay đổi; CSP/no-store và escape dữ liệu UI.
-- Backend xác minh quyền Binance độc lập UI. Read/UNKNOWN/AUTH_ERROR không được đặt/hủy REAL. Gateway chỉ triển khai ghi lệnh Spot, không có luồng rút/chuyển tiền, Futures hoặc Margin.
+- Backend khóa ghi lệnh REAL mặc định, kể cả với một key có Spot Trade. Trong môi trường đã mở khóa, quyền key, trạng thái tài khoản, độ mới của giá và các kiểm tra nghiệp vụ vẫn áp dụng. Gateway chỉ có chức năng ghi lệnh Spot.
 - Service user riêng rice, code/venv thuộc root. Unit có NoNewPrivileges, bỏ capabilities, chỉ cho ghi data, chặn home/devices/kernel và giới hạn RAM/tasks.
-- Runtime lock chặn hai backend dùng cùng dữ liệu. Update dựng venv riêng, kiểm tra phiên bản/import, backup trước chuyển và kiểm tra health trước báo thành công. Health lỗi thì phục hồi môi trường/unit cũ; không rollback sổ tài chính.
+- Runtime lock chặn hai backend dùng cùng dữ liệu. Launcher khóa các thao tác triển khai chạy đồng thời, chuẩn bị venv và unit riêng, rồi sao lưu trước khi chuyển bản. `/readyz` kiểm tra khởi tạo và heartbeat local, cùng mã build được launcher đối chiếu. `/api/status` yêu cầu đăng nhập để xem tình trạng các kết nối.
 
 ## Giới hạn còn lại
 
 - API secret, Telegram token, session signing key và backup là plaintext được bảo vệ bằng quyền filesystem, **chưa mã hóa at rest**. .env/session/backup quyền 600, thư mục backup 700. Root hoặc process chiếm quyền user app vẫn đọc được secret; sandbox không thay bảo vệ host.
 - API Read giảm hậu quả tài chính nhưng vẫn đọc được dữ liệu tài khoản theo quyền key. Khi cấp Trade, key bị lộ có thể gây mất vốn qua giao dịch dù không bật rút tiền.
 - Lock package cố định phiên bản đã kiểm thử, không bảo đảm không có CVE. Chỉ cài source/kho package tin cậy và tiếp tục cập nhật bảo mật.
-- Launcher giữ các venv và backup cũ; người vận hành theo dõi dung lượng và tự dọn. Backup có credentials, không gửi công khai hoặc đưa lên Git. Backup chứa env/session và database v1; không gồm logs, backtest hoặc dữ liệu Rice cũ ngoài v1.
-- Chưa xác nhận firewall từ Internet hoặc chạy unit sandbox trên VPS của người dùng. Linux/WSL, fake systemctl/rollback và syntax check không thay nghiệm thu VPS thật.
+- Launcher giữ các venv và backup cũ; người vận hành theo dõi dung lượng. Backup chứa env/session và database v1. `backup-verify` kiểm checksum và tính nhất quán SQLite trong thư mục tạm. Mã hóa bản sao trước khi mang ra khỏi VPS và giữ khóa giải mã tại máy quản trị. Logs và backtest được lưu riêng.
+- Kiểm tra firewall, systemd sandbox, Binance Read và Telegram trên chính VPS theo quy trình nghiệm thu trong README.
 
 Nguồn: [Ubuntu firewall](https://documentation.ubuntu.com/server/how-to/security/firewalls/), [OWASP TLS](https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html), [Binance API key](https://www.binance.com/en/support/faq/detail/360002502072), [systemd sandbox](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html).

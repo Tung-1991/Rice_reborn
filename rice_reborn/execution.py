@@ -3,8 +3,16 @@ import hashlib,json,threading,time,uuid
 from .models import dec,ZERO,new_position,wire
 from .exchange import ExchangeError
 
-FINAL={'FILLED','CANCELED','REJECTED','EXPIRED','CANCELLED'}
+FINAL={'FILLED','CANCELED','REJECTED','EXPIRED','EXPIRED_IN_MATCH','CANCELLED'}
 ACTIVE={'PENDING','SENDING','NEW','PARTIALLY_FILLED','UNKNOWN','CANCEL_PENDING','ACCOUNTING_PENDING','WAITING_BALANCE','PAUSED'}
+EDITABLE={'PENDING','NEW','PARTIALLY_FILLED','WAITING_BALANCE','PAUSED'}
+UNRESOLVED=ACTIVE-EDITABLE
+
+class TradeConflict(RuntimeError):
+    """The order changed or is awaiting a definitive broker state."""
+
+def order_id(mode,token):
+    return hashlib.sha256((mode+':'+token).encode()).hexdigest()[:28]
 
 class Execution:
     def __init__(self,store,gateway,strategy,notify=lambda *a,**k:None,clock=time.time):
@@ -28,6 +36,10 @@ class Execution:
         q=self.quotes.get(name,{})
         if not -5<=self.clock()-q.get('at',0)<=10 or dec(q.get('price',0))<=0: raise ValueError('Chờ giá thị trường mới (tối đa 10 giây).')
         return dec(q['price'])
+    def guard_real_trade(self):
+        self.gateway.guard_trade()
+        if not self.account_at or not 0<=self.clock()-self.account_at<=20: raise ValueError('Snapshot tài khoản cũ; chờ đồng bộ.')
+        if self.account.get('canTrade') is not True: raise PermissionError('Tài khoản Binance chưa xác nhận có quyền giao dịch.')
     def balance(self,mode,asset='USDT'):
         if mode=='PAPER':
             if asset=='USDT': return dec(self.store.get('paper','cash',self.settings.get('paper_capital','1000')))
@@ -39,8 +51,8 @@ class Execution:
         return sum((dec(o['remaining'])*(dec(o['reserve_price']) if side=='BUY' else 1) for o in self.orders(mode)
             if o['side']==side and o['status'] in ACTIVE and (not name or o['symbol']==name)
             and (mode=='PAPER' or not o.get('broker_id'))),ZERO)
-    def available(self,mode,asset='USDT'):
-        return max(ZERO,self.balance(mode,asset)-self.reserved(mode,'BUY' if asset=='USDT' else 'SELL',None if asset=='USDT' else asset+'USDT'))
+    def available(self,mode,asset='USDT',release=ZERO):
+        return max(ZERO,self.balance(mode,asset)+release-self.reserved(mode,'BUY' if asset=='USDT' else 'SELL',None if asset=='USDT' else asset+'USDT'))
     def create(self,data,source='MANUAL',decision=None,parent_trade=None):
         with self.lock:
             mode=data.get('mode'); side=data.get('side'); name=data['symbol']; kind=data.get('type','MARKET')
@@ -56,13 +68,13 @@ class Execution:
                     raise ValueError('SL/TP riêng ngoài giới hạn.')
             token=str(data.get('request_id') or uuid.uuid4().hex)
             if len(token)>100: raise ValueError('Request ID quá dài.')
-            oid=hashlib.sha256((mode+':'+token).encode()).hexdigest()[:28]
+            oid=order_id(mode,token)
             signature=hashlib.sha256(json.dumps(wire({k:v for k,v in data.items() if k!='request_id'}),sort_keys=True).encode()).hexdigest()
             existing=self.store.get('order',oid)
             if existing:
                 if existing['signature']!=signature: raise ValueError('Request ID đã dùng cho nội dung khác.')
                 return existing
-            if mode=='REAL': self.gateway.guard_trade()
+            if mode=='REAL': self.guard_real_trade()
             instrument=self.instruments.get(name)
             if not instrument: raise ValueError('Cặp Spot USDT không được hỗ trợ.')
             current=self.quote(name); price=dec(data.get('price') or current); qty=dec(data['quantity'])
@@ -82,7 +94,7 @@ class Execution:
                 priority=self.settings.get('priority',{}).get(name,{})
                 if priority.get('mode')=='ALERT': raise ValueError('Mã Priority ALERT chỉ nhận tín hiệu.')
                 if mode=='REAL':
-                    owned={o.get('broker_id') for o in self.orders(mode) if o.get('broker_id')}
+                    owned={o['broker_id'] for o in self.orders(mode) if o['symbol']==name and o.get('broker_id')}
                     if side=='BUY' and any(x['symbol']==name and str(x['orderId']) not in owned for x in self.external_orders): raise ValueError('Có lệnh ngoài app đang hoạt động cùng cặp.')
                     physical=sum((dec(x['free'])+dec(x['locked']) for x in self.account.get('balances',[]) if x['asset']==instrument.base),ZERO)
                     recorded=sum((dec(p['quantity']) for p in self.positions(mode) if p['symbol']==name),ZERO)
@@ -94,7 +106,7 @@ class Execution:
                 'created_at':now,'updated_at':now,'broker_id':'','cross_id':(decision or {}).get('cross',{}).get('id','') if (decision or {}).get('cross') else '',
                 'decision':decision or {},'exit':data.get('exit'),'entry_plan':entry_plan, 'result':'CHƯA GỬI SÀN'}
             with self.store.transaction():
-                self.save_order(order); self.store.event('order:'+oid,'ORDER',order,mode,name)
+                self.save_order(order); self.store.event('order:'+oid,'ORDER',order,mode,name,now)
                 if source=='BOT' and side=='BUY' and order['cross_id']:
                     m=self.strategy.memory(name,mode,now); m['attempted'].append(order['cross_id']); self.strategy.save(name,mode,m)
             self.notify('order:'+oid,'orders',name,f'{mode} {side} {qty} · CHỜ GỬI · {order["reason"]}')
@@ -104,33 +116,99 @@ class Execution:
             order=self.store.get('order',oid)
             if not order: raise ValueError('Không tìm thấy lệnh.')
             if order['status'] in FINAL: return order
+            if not self.editable(order): raise TradeConflict('Lệnh chưa rõ; cần đối soát trước khi hủy/sửa.')
             if order['mode']=='REAL': self.gateway.guard_trade()
-            if order['status'] in ('UNKNOWN','ACCOUNTING_PENDING'): raise ValueError('Lệnh chưa rõ; cần đối soát trước khi hủy/sửa.')
             if order['mode']=='REAL' and order.get('broker_id'):
                 order['status']='CANCEL_PENDING'; self.save_order(order)
                 try: self.report(order,self.gateway.cancel(order))
                 except ExchangeError as exc:
                     order['result']=str(exc); self.save_order(order); raise
+                except (ValueError,KeyError,TypeError) as exc:
+                    raise TradeConflict('Chưa xác nhận hủy lệnh gốc; chờ đối soát.') from exc
             else:
-                order.update(status='CANCELED',result='Đã hủy tại local',updated_at=time.time()); self.save_order(order)
-            current=self.store.get('order',oid)
-            return current
+                order.update(status='CANCELED',result='Đã hủy tại local',updated_at=self.clock()); self.save_order(order)
+            return self.store.get('order',oid)
+
+    def editable(self,order):
+        if order['status'] not in EDITABLE: return False
+        return order['mode']!='REAL' or order['status'] not in ('NEW','PARTIALLY_FILLED') or bool(order.get('broker_id'))
+
+    def preflight_replace(self,old,quantity,price):
+        mode,name=old['mode'],old['symbol']
+        if mode=='REAL': self.guard_real_trade()
+        instrument=self.instruments.get(name)
+        if not instrument: raise ValueError('Cặp Spot USDT không được hỗ trợ.')
+        self.quote(name)
+        instrument.validate(quantity,price)
+        remaining=dec(old['remaining'])
+        if quantity>remaining: raise TradeConflict('Lệnh thay vượt khối lượng còn lại; tải lại lệnh.')
+        is_buy=old['side']=='BUY'
+        asset='USDT' if is_buy else instrument.base
+        release=remaining*dec(old['reserve_price']) if is_buy else remaining
+        if mode=='REAL' and old.get('broker_id'):
+            locked=next((dec(b['locked']) for b in self.account.get('balances',[]) if b['asset']==asset),ZERO)
+            release=min(remaining*dec(old['price']) if is_buy else remaining,locked)
+        if not is_buy:
+            position=self.store.get('position',old['trade_id'])
+            allocated=sum((dec(o['remaining']) for o in self.orders(mode) if o.get('trade_id')==old['trade_id'] and o['side']=='SELL' and o['status'] in ACTIVE and o['id']!=old['id']),ZERO)
+            if not position or quantity>dec(position['quantity'])-allocated:
+                raise TradeConflict('Vị thế chưa đủ khối lượng khả dụng cho lệnh thay.')
+        required=quantity*price*dec('1.002') if is_buy else quantity
+        if required>self.available(mode,asset,release): raise ValueError('Số dư khả dụng không đủ cho lệnh thay.')
+
     def replace(self,oid,data):
         with self.lock:
             old=self.store.get('order',oid)
             if not old or old['type']!='LIMIT': raise ValueError('Chỉ sửa lệnh LIMIT.')
-            self.instruments[old['symbol']].validate(data.get('quantity',old['remaining']),data.get('price',old['price']))
-            self.cancel(oid); old=self.store.get('order',oid)
-            if old['status'] not in FINAL: raise ValueError('Chưa xác nhận hủy; chưa tạo lệnh thay.')
-            if old['mode']=='REAL': self.account=self.gateway.account(); self.account_at=self.clock()
-            # Explicit cancel-then-new avoids interpreting a partially successful cancelReplace as success.
-            return self.create({'mode':old['mode'],'side':old['side'],'symbol':old['symbol'],'type':'LIMIT','quantity':data.get('quantity',old['remaining']),
-                'price':data.get('price',old['price']),'trade_id':old['trade_id'],'request_id':data['request_id'],'reason':'REPLACE:'+oid,
-                'entry_plan':old.get('entry_plan',{})},parent_trade=old['trade_id'])
-    def process(self,exit_decisions=None):
+            request_id=data.get('request_id')
+            if not isinstance(request_id,str) or not request_id.strip() or len(request_id)>100:
+                raise ValueError('Cần request_id hợp lệ để sửa lệnh.')
+            intent=self.store.get('amendment',oid)
+            if intent and request_id!=intent['request_id']:
+                # An amended request can be replaced only after the original is confirmed open with new fills.
+                if not self.editable(old) or dec(old['filled'])==dec(intent['filled']) or 'expected_filled' not in data:
+                    raise TradeConflict('Lệnh đã có yêu cầu sửa khác; kiểm tra lại trạng thái.')
+                intent=None
+            baseline=dec(data.get('expected_filled',intent['filled'] if intent else old['filled']))
+            quantity=dec(data.get('quantity',intent['quantity'] if intent else old['remaining']))
+            price=dec(data.get('price',intent['price'] if intent else old['price']))
+            token='replace:'+hashlib.sha256((oid+':'+request_id).encode()).hexdigest()
+            if intent:
+                if (baseline,quantity,price)!=tuple(dec(intent[k]) for k in ('filled','quantity','price')):
+                    raise TradeConflict('Lệnh đã có yêu cầu sửa khác; kiểm tra lại trạng thái.')
+                existing=self.store.get('order',order_id(old['mode'],token))
+                if existing: return existing
+            if baseline!=dec(old['filled']) or old['status']=='FILLED' or dec(old['remaining'])<=0:
+                raise TradeConflict('Khối lượng đã khớp thay đổi; tải lại và kiểm tra lệnh.')
+            if self.editable(old):
+                self.preflight_replace(old,quantity,price)
+                if not intent:
+                    self.store.put('amendment',oid,{'request_id':request_id,'filled':baseline,'quantity':quantity,'price':price})
+                try: old=self.cancel(oid)
+                except ExchangeError as exc:
+                    raise TradeConflict('Chưa xác nhận hủy lệnh gốc; chờ đối soát rồi thử lại cùng yêu cầu.') from exc
+            elif not intent:
+                raise TradeConflict('Lệnh gốc đã kết thúc hoặc đang đối soát; tải lại trạng thái.')
+            if old['status'] not in ('CANCELED','CANCELLED') or baseline!=dec(old['filled']):
+                raise TradeConflict('Lệnh gốc chưa hủy hoặc khối lượng khớp đã đổi; chưa tạo lệnh thay.')
+            if old['mode']=='REAL':
+                try: self.account=self.gateway.account(); self.account_at=self.clock()
+                except ExchangeError as exc:
+                    raise TradeConflict('Lệnh gốc đã hủy; chờ đồng bộ số dư rồi thử lại cùng yêu cầu.') from exc
+            # The journal precedes cancellation. A committed replacement is recovered by its deterministic ID.
+            try:
+                kind='LOCAL_LIMIT' if old.get('local_trigger') and not old.get('broker_id') else 'LIMIT'
+                return self.create({'mode':old['mode'],'side':old['side'],'symbol':old['symbol'],'type':kind,
+                    'quantity':wire(quantity),'price':wire(price),'trade_id':old['trade_id'],'request_id':token,'reason':'REPLACE:'+oid,
+                    'entry_plan':old.get('entry_plan',{})},parent_trade=old['trade_id'])
+            except (ValueError,PermissionError,ExchangeError) as exc:
+                raise TradeConflict('Lệnh gốc đã hủy; chưa tạo lệnh thay. '+str(exc)) from exc
+
+    def process(self,exit_decisions=None,*,symbol=None):
         exit_decisions=exit_decisions or {}
         with self.lock:
             for order in self.orders():
+                if symbol is not None and order['symbol']!=symbol: continue
                 if order['status'] not in ('PENDING','NEW','PARTIALLY_FILLED','WAITING_BALANCE'): continue
                 mode=order['mode']
                 if order['source']=='BOT' and not self.bot[mode] and not order.get('broker_id'):
@@ -154,41 +232,68 @@ class Execution:
                         q=dec(order['remaining']); self.apply_fill(order,{'id':'paper:'+order['id'],'qty':str(q),'price':str(fill_price),'commission':str(q*fill_price*dec('.001')),'commissionAsset':'USDT','time':int(self.clock()*1000)})
                         order=self.store.get('order',order['id']); order.update(status='FILLED',result='PAPER khớp mô phỏng'); self.save_order(order)
                     elif not order.get('broker_id'):
-                        self.gateway.guard_trade()
+                        self.guard_real_trade()
                         self.quote(order['symbol'])
-                        if time.time()-self.account_at>20: continue
-                        order.update(status='SENDING',updated_at=time.time()); self.save_order(order)
-                        try: self.report(order,self.gateway.place(order))
+                        order.update(status='SENDING',updated_at=self.clock()); self.save_order(order)
+                        try: row=self.gateway.place(order)
                         except ExchangeError as exc:
                             order.update(status='UNKNOWN' if exc.unknown else 'REJECTED',result=str(exc)); self.save_order(order)
+                        else:
+                            try: self.report(order,row)
+                            except (ValueError,KeyError,TypeError):
+                                current=self.store.get('order',order['id'])
+                                if current['status'] not in FINAL:
+                                    current.update(status='ACCOUNTING_PENDING' if current.get('broker_id') else 'UNKNOWN',result='Phản hồi chưa xác minh; chờ đối soát.')
+                                    self.save_order(current)
                 except (ValueError,PermissionError) as exc:
                     if not order.get('broker_id'): order.update(status='PAUSED',result=str(exc)); self.save_order(order)
-    def report(self,order,row,trades=None):
-        current=self.store.get('order',order['id']); expected=current['client_id']
-        if row.get('symbol',current['symbol'])!=current['symbol'] or row.get('origClientOrderId',row.get('clientOrderId',expected))!=expected: raise ValueError('Phản hồi không đúng lệnh.')
-        current['broker_id']=str(row.get('orderId',current.get('broker_id','')))
+
+    def report(self,order,row,trades=None,*,lookup_fee=True):
+        current=self.store.get('order',order['id'])
+        broker_id=str(row['orderId']); known=current.get('broker_id')
+        client_id=row.get('origClientOrderId',row.get('clientOrderId'))
+        if row['symbol']!=current['symbol'] or not broker_id.isdigit() or (broker_id!=known if known else client_id!=current['client_id']):
+            raise ValueError('Phản hồi không đúng lệnh.')
+        executed=dec(row['executedQty']); status=row['status']
+        if not dec(current['filled'])<=executed<=dec(current['quantity']) or (status=='FILLED' and executed!=dec(current['quantity'])):
+            raise ValueError('Số lượng đã khớp trong phản hồi không hợp lệ.')
+        current['broker_id']=broker_id
+        if not known: self.save_order(current)
         fills=row.get('fills',[]) if trades is None else [x for x in trades if str(x.get('orderId'))==current['broker_id']]
         for f in fills:
             fid=f.get('tradeId',f.get('id'))
             if fid is None: continue
             fill={**f,'id':current['symbol']+':'+str(fid),'qty':f.get('qty',f.get('quantity')),'time':f.get('time',row.get('transactTime',int(time.time()*1000)))}
-            self.apply_fill(current,fill)
-        current=self.store.get('order',order['id']); current['broker_id']=str(row.get('orderId',current.get('broker_id','')))
-        executed=dec(row.get('executedQty',current['filled']))
-        status=row.get('status','UNKNOWN')
-        current.update(status='ACCOUNTING_PENDING' if executed!=dec(current['filled']) else status,result='CHỜ ĐỐI SOÁT KHỚP' if executed!=dec(current['filled']) else status,updated_at=time.time())
+            self.apply_fill(current,fill,lookup_fee=lookup_fee)
+        current=self.store.get('order',order['id'])
+        if status=='PENDING_CANCEL': status='CANCEL_PENDING'
+        if status not in ACTIVE|FINAL: status='UNKNOWN'
+        if executed!=dec(current['filled']): status='ACCOUNTING_PENDING'
+        current.update(status=status,result='CHỜ ĐỐI SOÁT KHỚP' if status=='ACCOUNTING_PENDING' else status,updated_at=self.clock())
         self.save_order(current)
+        return status
+
     def reconcile(self):
+        ready=True
         for order in self.orders('REAL'):
-            if order['status'] not in ACTIVE or order['status']=='PENDING': continue
+            broker_id=order.get('broker_id')
+            if order['status'] not in ACTIVE or (not broker_id and order['status'] in ('PENDING','WAITING_BALANCE','PAUSED')): continue
             try:
-                row=self.gateway.order(order['symbol'],order['client_id'])
-                trades=self.gateway.trades(order['symbol']) if dec(row.get('executedQty',0))>dec(order['filled']) else []
-                self.report(order,row,trades)
-            except ExchangeError as exc:
-                # A not-found after an unknown POST is not proof it was never accepted.
-                order['result']=str(exc); self.save_order(order)
+                row=self.gateway.order(order['symbol'],order['client_id'],**({'broker_id':broker_id} if broker_id else {}))
+                trades=self.gateway.trades(order['symbol'],order_id=row['orderId']) if dec(row['executedQty'])>dec(order['filled']) else []
+                with self.lock:
+                    if self.store.get('order',order['id'])!=order:
+                        ready=False
+                        continue
+                    if self.report(order,row,trades,lookup_fee=False) in UNRESOLVED: ready=False
+            except (ExchangeError,ValueError,KeyError,TypeError) as exc:
+                ready=False
+                with self.lock:
+                    # A failed or stale lookup cannot invalidate a concurrent cancellation.
+                    if self.store.get('order',order['id'])==order:
+                        order['result']=str(exc); self.save_order(order)
         self.repair_fees()
+        return ready
     def repair_fees(self):
         from .accounting import rebuild
         pending=[p for p in self.store.all('position') if p.get('fees_pending')]
@@ -233,7 +338,7 @@ class Execution:
                     if streak>=self.settings['rules']['loss_lock_count']:
                         memory['loss_lock_until']=-1 if self.settings['rules']['loss_lock_mode']=='MANUAL' else closed[0]['closed_at']+self.settings['rules']['loss_lock_hours']*3600
                     self.strategy.save(p['symbol'],p['mode'],memory)
-    def apply_fill(self,order,fill):
+    def apply_fill(self,order,fill,*,lookup_fee=True):
         # Convert a non-quote commission before entering the financial transaction.
         # Historical minute close is an explicitly estimated valuation, never a new fill.
         asset=fill.get('commissionAsset','USDT'); fee=dec(fill.get('commission',0)); base=self.instruments[order['symbol']].base
@@ -242,7 +347,7 @@ class Execution:
         if fee_quote is None:
             q=self.quotes.get(asset+'USDT',{})
             if abs(q.get('at',0)-at)<=10 and dec(q.get('price',0))>0: fee_quote=fee*dec(q['price'])
-            elif order['mode']=='REAL' and self.gateway.configured:
+            elif lookup_fee and order['mode']=='REAL' and self.gateway.configured:
                 try:
                     minute=int(at*1000)//60000*60000; rows=self.gateway.klines(asset+'USDT','1m',1,minute,minute+59999)
                     if rows and rows[0]['open_time']==minute and rows[0]['closed']: fee_quote=fee*dec(rows[0]['close'])
@@ -250,8 +355,8 @@ class Execution:
         estimated=asset not in ('USDT',base) and fee_quote is not None
         fill={**fill,'fee_usdt':str(fee_quote) if fee_quote is not None else None,'fee_valuation':'ESTIMATED_MARKET_PRICE' if estimated else 'QUOTE_OR_BASE' if fee_quote is not None else 'UNKNOWN'}
         with self.store.transaction():
-            key=order['mode']+':fill:'+str(fill['id'])
-            if not self.store.receipt(key): return
+            receipt_key=order['mode']+':fill:'+str(fill['id'])
+            if not self.store.receipt(receipt_key): return
             o=self.store.get('order',order['id']); q,p=dec(fill['qty']),dec(fill['price']); fee=dec(fill.get('commission',0)); asset=fill.get('commissionAsset','USDT'); base=self.instruments[o['symbol']].base
             if q<=0 or p<=0 or q>dec(o['remaining']): raise ValueError('Fill không hợp lệ hoặc vượt lượng còn lại.')
             at=float(fill.get('time',time.time()*1000))/1000
@@ -314,5 +419,5 @@ class Execution:
             if o['mode']=='PAPER':
                 cash=self.balance('PAPER'); cash+=q*p-fee if o['side']=='SELL' else -(q*p+fee); self.store.put('paper','cash',str(cash))
             self.store.put('position',position['id'],position); self.save_order(o)
-            self.store.event(key,'FILL',{**fill,'order_id':o['id'],'trade_id':o['trade_id'],'side':o['side'],'symbol':o['symbol']},o['mode'],o['symbol'],at)
-        self.notify(key,'orders',o['symbol'],f'{o["mode"]} {o["side"]} KHỚP {q} @ {p} · {o["reason"]}')
+            self.store.event(receipt_key,'FILL',{**fill,'order_id':o['id'],'trade_id':o['trade_id'],'side':o['side'],'symbol':o['symbol']},o['mode'],o['symbol'],at)
+        self.notify(receipt_key,'orders',o['symbol'],f'{o["mode"]} {o["side"]} KHỚP {q} @ {p} · {o["reason"]}')

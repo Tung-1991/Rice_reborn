@@ -1,3 +1,7 @@
+import threading
+import time
+
+import pytest
 from werkzeug.security import generate_password_hash
 from rice_reborn.config import Environment
 from rice_reborn.service import Service
@@ -108,3 +112,91 @@ def test_missing_request_id(client): assert post(client,'/api/orders',{'mode':'P
 
 def test_invalid_decimal_returns_validation_error(client):
     assert post(client,'/api/orders',{'mode':'PAPER','symbol':'LINKUSDT','side':'BUY','quantity':'bad','request_id':'bad-decimal'}).status_code==400
+
+
+def test_readyz_only_reports_local_initialization_and_build(tmp_path,monkeypatch):
+    build='a'*40
+    monkeypatch.setenv('RICE_BUILD_SHA',build)
+    service=Service(Environment(tmp_path))
+    client=create_web_app(service).test_client()
+
+    assert client.get('/healthz').status_code==200
+    response=client.get('/readyz')
+    assert response.status_code==503 and response.json=={'ok':False,'build':build}
+    assert 'Set-Cookie' not in response.headers
+    assert client.get('/readyz',environ_overrides={'REMOTE_ADDR':'192.0.2.11'}).status_code==404
+
+    service._coordinator_at=time.monotonic()
+    service.errors.update(market='Binance offline',reconciliation='Read offline')
+    service.telegram.error='Telegram offline'
+    assert client.get('/readyz').json=={'ok':True,'build':build}
+    assert client.get('/api/status').status_code==401
+
+    service._coordinator_at-=60
+    assert client.get('/readyz').status_code==503
+
+
+def test_reconcile_network_wait_does_not_block_coordinator(tmp_path,monkeypatch):
+    env=Environment(tmp_path)
+    env.values={'BINANCE_API_KEY':'fake-key','BINANCE_API_SECRET':'fake-secret'}
+    service=Service(env)
+    client=create_web_app(service).test_client()
+    started=threading.Event()
+    release=threading.Event()
+    calls=[]
+
+    def wait_for_network():
+        calls.append(1)
+        started.set()
+        assert release.wait(5)
+        return True
+
+    monkeypatch.setattr(service,'refresh_async',lambda: None)
+    monkeypatch.setattr(service.execution,'reconcile',wait_for_network)
+    service.start()
+    try:
+        assert started.wait(4)
+        deadline=time.monotonic()+4
+        while not service.ready() and time.monotonic()<deadline:
+            time.sleep(.01)
+        assert client.get('/readyz').status_code==200
+        service.reconcile_async()
+        assert calls==[1]
+    finally:
+        service.close()
+        release.set()
+
+
+def test_demo_liquidity_is_offline(client,service,monkeypatch):
+    def deny_network():
+        pytest.fail('DEMO cannot query Binance liquidity.')
+
+    monkeypatch.setattr(service.gateway,'ticker',deny_network)
+    response=post(client,'/api/volume-scan',{'source':'LIQUIDITY','count':2,'threshold':.01})
+    assert response.status_code==200
+    assert response.json['scanned']==2 and len(response.json['rows'])==2
+
+
+def test_replace_filled_order_returns_conflict(client,service):
+    placed=post(client,'/api/orders',{'mode':'PAPER','symbol':'SOLUSDT','side':'BUY','type':'LIMIT',
+        'quantity':'.1','price':'200','request_id':'original'})
+    assert placed.status_code==200
+    order_id=placed.json['id']
+    service.execution.process()
+    assert service.store.get('order',order_id)['status']=='FILLED'
+    replaced=post(client,f'/api/orders/{order_id}/replace',{'quantity':'.1','price':'200',
+        'expected_filled':'0','request_id':'replace-filled'})
+    assert replaced.status_code==409
+    assert len(service.execution.orders())==1
+
+
+def test_live_start_without_password_never_initializes_runtime(tmp_path,monkeypatch):
+    from rice_reborn.main import main
+
+    monkeypatch.setattr('sys.argv',['rice-reborn','--once'])
+    monkeypatch.setenv('RICE_HOME',str(tmp_path))
+    monkeypatch.setenv('RICE_ENV_FILE',str(tmp_path/'.env'))
+    monkeypatch.delenv('RICE_PASSWORD_HASH',raising=False)
+    with pytest.raises(SystemExit,match='Chưa có mật khẩu'):
+        main()
+    assert not (tmp_path/'data').exists()

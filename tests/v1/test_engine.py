@@ -4,8 +4,8 @@ import time
 import pytest
 from rice_reborn.models import Instrument,dec,new_position,DAY
 from rice_reborn.config import DEFAULT_RULES,DEFAULT_SETTINGS,validate_settings
-from rice_reborn.execution import Execution
-from rice_reborn.exchange import Binance
+from rice_reborn.execution import Execution,TradeConflict
+from rice_reborn.exchange import Binance,ExchangeError
 from rice_reborn.store import Store
 from rice_reborn.strategy import Strategy,indicators
 from rice_reborn.maths import protect_level
@@ -108,9 +108,25 @@ def test_base_fee_inventory(ex):
     assert ex.positions()[0]['quantity']=='0.999'
 
 def test_real_readonly_blocks_below_http(ex):
+    ex.gateway.real_trade_enabled=True
     ex.gateway.permissions=lambda **kw:{'read':True,'trade':False}
     with pytest.raises(PermissionError): ex.create({'mode':'REAL','symbol':'LINKUSDT','side':'BUY','quantity':'1'})
     assert not ex.orders()
+
+def test_real_submission_needs_fresh_trading_account(ex):
+    ex.gateway.guard_trade=lambda:None
+    data={'mode':'REAL','symbol':'LINKUSDT','side':'BUY','quantity':'1'}
+    ex.account={'canTrade':False,'balances':[{'asset':'USDT','free':'1000','locked':'0'}]}
+    ex.account_at=time.time()
+    with pytest.raises(PermissionError): ex.create(data)
+    ex.account['canTrade']=True; ex.account_at-=21
+    with pytest.raises(ValueError,match='Snapshot'): ex.create(data)
+    ex.account_at=time.time()
+    order=ex.create(data)
+    ex.account['canTrade']=False
+    ex.gateway.place=lambda _order: pytest.fail('Account canTrade=False reached a write')
+    ex.process()
+    assert ex.store.get('order',order['id'])['status']=='PAUSED'
 
 def test_stale_quote(ex):
     ex.quotes['LINKUSDT']['at']=time.time()-30
@@ -222,6 +238,71 @@ def test_invalid_replace_does_not_cancel_valid_order(ex):
     with pytest.raises(ValueError): ex.replace(old['id'],{'price':'99.001','quantity':'.5','request_id':'invalid'})
     assert ex.store.get('order',old['id'])['status']=='PENDING'
 
+def test_filled_order_cannot_be_replaced(ex):
+    old=ex.create({'mode':'PAPER','symbol':'LINKUSDT','side':'BUY','type':'LIMIT','price':'100','quantity':'1'})
+    ex.process()
+    with pytest.raises(TradeConflict): ex.replace(old['id'],{'request_id':'filled','price':'99','quantity':'1','expected_filled':'0'})
+    assert [o['status'] for o in ex.orders()]==['FILLED']
+
+def test_replace_resumes_after_local_cancel_and_restart(ex,monkeypatch):
+    old=ex.create({'mode':'PAPER','symbol':'LINKUSDT','side':'BUY','type':'LOCAL_LIMIT','price':'90','quantity':'1'})
+    data={'request_id':'resume','price':'89','quantity':'1','expected_filled':'0'}
+    def unavailable(*args,**kwargs): raise ValueError('Giá quá cũ.')
+    monkeypatch.setattr(ex,'create',unavailable)
+    with pytest.raises(TradeConflict,match='đã hủy'): ex.replace(old['id'],data)
+    assert ex.store.get('order',old['id'])['status']=='CANCELED'
+    again=Execution(ex.store,ex.gateway,ex.strategy)
+    again.instruments=ex.instruments; again.quotes=ex.quotes; again.settings=ex.settings
+    replacement=again.replace(old['id'],data)
+    assert replacement['local_trigger'] and replacement['trade_id']==old['trade_id']
+    assert again.replace(old['id'],data)['id']==replacement['id']
+    with pytest.raises(TradeConflict): again.replace(old['id'],{**data,'price':'88'})
+    assert len(again.orders())==2
+
+@pytest.mark.parametrize('broker_status,executed',[('CANCELED','0'),('CANCELED','.5'),('PARTIALLY_FILLED','.5')])
+def test_replace_after_uncertain_cancel_depends_on_reconciled_fill(ex,broker_status,executed):
+    ex.gateway.guard_trade=lambda:None
+    ex.account={'canTrade':True,'balances':[{'asset':'USDT','free':'1000','locked':'0'}]}; ex.account_at=time.time()
+    ex.gateway.account=lambda:ex.account
+    old=ex.create({'mode':'REAL','symbol':'LINKUSDT','side':'BUY','type':'LOCAL_LIMIT','price':'100','quantity':'1'})
+    old.update(status='NEW',broker_id='123'); ex.save_order(old)
+    data={'request_id':'amend','price':'99','quantity':'1','expected_filled':'0'}
+    def timeout(_order): raise ExchangeError('timeout',unknown=True)
+    ex.gateway.cancel=timeout
+    for _ in range(2):
+        with pytest.raises(TradeConflict): ex.replace(old['id'],data)
+    assert ex.store.get('order',old['id'])['status']=='CANCEL_PENDING'
+    def query(name,client_id,*,broker_id):
+        assert broker_id=='123'
+        return {'symbol':name,'clientOrderId':'cancellation-updated-id','orderId':123,'status':broker_status,'executedQty':executed}
+    ex.gateway.order=query
+    ex.gateway.trades=lambda name,*,order_id:[{'orderId':123,'id':1,'qty':'.5','price':'100','commission':'0','commissionAsset':'USDT','time':int(time.time()*1000)}]
+    assert ex.reconcile()
+    if executed!='0':
+        with pytest.raises(TradeConflict): ex.replace(old['id'],data)
+        assert len(ex.orders())==1 and ex.positions('REAL')[0]['quantity']=='0.5'
+        if broker_status=='PARTIALLY_FILLED':
+            ex.gateway.cancel=lambda _order:{**query('LINKUSDT','',broker_id='123'),'status':'CANCELED'}
+            replacement=ex.replace(old['id'],{**data,'request_id':'reviewed-again','quantity':'.5','expected_filled':'.5'})
+            assert replacement['quantity']=='0.5' and replacement['status']=='PENDING'
+    else:
+        replacement=ex.replace(old['id'],data)
+        assert replacement['status']=='PENDING' and not replacement['local_trigger']
+
+def test_reconciliation_does_not_overwrite_concurrent_cancel(ex):
+    ex.gateway.guard_trade=lambda:None
+    ex.account={'canTrade':True,'balances':[{'asset':'USDT','free':'1000','locked':'0'}]}; ex.account_at=time.time()
+    old=ex.create({'mode':'REAL','symbol':'LINKUSDT','side':'BUY','type':'LIMIT','price':'100','quantity':'1'})
+    old.update(status='NEW',broker_id='123'); ex.save_order(old)
+    row={'symbol':'LINKUSDT','clientOrderId':old['client_id'],'orderId':123,'status':'NEW','executedQty':'0'}
+    ex.gateway.cancel=lambda _order:{**row,'status':'CANCELED'}
+    def query(*args,**kwargs):
+        ex.cancel(old['id'])
+        return row
+    ex.gateway.order=query
+    assert not ex.reconcile()
+    assert ex.store.get('order',old['id'])['status']=='CANCELED'
+
 def test_price_gap_cannot_make_paper_cash_negative(ex):
     buy(ex,quantity='9'); ex.quotes['LINKUSDT']['price']='200'; ex.process()
     assert ex.orders()[0]['status']=='REJECTED' and ex.balance('PAPER')==1000 and not ex.positions()
@@ -254,7 +335,7 @@ def test_future_quote_not_accepted(ex):
 def test_unknown_post_is_not_retried(ex):
     from rice_reborn.exchange import ExchangeError
     ex.gateway.guard_trade=lambda:None; ex.gateway.permissions=lambda **kw:{'trade':True}
-    ex.account={'balances':[{'asset':'USDT','free':'1000','locked':'0'}]}; ex.account_at=time.time(); calls=[]
+    ex.account={'canTrade':True,'balances':[{'asset':'USDT','free':'1000','locked':'0'}]}; ex.account_at=time.time(); calls=[]
     def fail(order): calls.append(order['id']); raise ExchangeError('timeout',unknown=True)
     ex.gateway.place=fail
     o=ex.create({'mode':'REAL','symbol':'LINKUSDT','side':'BUY','quantity':'1'})
